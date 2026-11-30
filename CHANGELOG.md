@@ -3,6 +3,18 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.25.1 (2026-11-30)
+
+- Fixed: a Claude Code tab sometimes didn't come back when Switchboard restarted. It said "No conversation found to
+  continue", and pressing Enter gave the same error. The cause: restored tabs ran `claude --continue`, which fails when
+  the folder has no saved conversation. That happens when nothing had been typed in the tab yet, because Claude Code
+  only saves a conversation after the first message. Each Claude Code tab now has its own conversation, so restoring it
+  (or pressing Enter after Claude Code exits) reopens that conversation, or starts a new one if nothing was ever sent.
+  This also fixes two Claude Code tabs in the same folder both reopening the same conversation.
+  - Tabs saved by 3.25.0 reopen that folder's newest conversation once, then keep their own from then on.
+  - If you use `/clear` in a tab, Claude Code starts a new conversation that Switchboard can't see, so a restore brings
+    back the conversation from before the `/clear`.
+
 ## 3.25.0 (2026-11-27)
 
 - Claude Code projects folder (Settings > Terminal & SSH): point it at the folder that holds your projects. Claude Code

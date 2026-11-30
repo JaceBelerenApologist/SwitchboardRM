@@ -95,6 +95,44 @@ internal static class Shells
         return new ShellInfo("claude-code", "Claude Code", command);
     }
 
+    /// <summary>Where Claude Code keeps its conversations: one folder per working folder, one .jsonl per conversation.</summary>
+    private static string ClaudeProjects =>
+        Path.Combine(Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR") is { Length: > 0 } dir
+            ? dir : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude"), "projects");
+
+    /// <summary>
+    /// Arguments that tie a Claude Code tab to its own conversation: resume it if Claude Code has saved it, otherwise
+    /// start a new one under that ID. Claude Code only writes a conversation once the first message is sent, so a tab
+    /// that was never used has nothing to resume (and --resume / --continue would fail with "No conversation found").
+    /// </summary>
+    public static string ClaudeSessionArgs(string id)
+    {
+        bool saved = false;
+        try { saved = Directory.Exists(ClaudeProjects) && Directory.EnumerateFiles(ClaudeProjects, id + ".jsonl", SearchOption.AllDirectories).Any(); }
+        catch (Exception ex) { Log.Write("Couldn't look for the Claude Code conversation: " + ex.Message); }
+        return saved ? " --resume " + id : " --session-id " + id;
+    }
+
+    /// <summary>
+    /// The newest Claude Code conversation in a folder (its ID), or null. For Claude Code tabs saved by 3.25.0, which
+    /// didn't record their conversation. Claude Code names a folder's store after its path with every character
+    /// other than a letter or digit replaced by '-' (C:\Apps\Proj = C--Apps-Proj).
+    /// </summary>
+    public static string LatestClaudeConversation(string folder)
+    {
+        try
+        {
+            string store = Path.Combine(ClaudeProjects, System.Text.RegularExpressions.Regex.Replace(folder.TrimEnd('\\', '/'), "[^A-Za-z0-9]", "-"));
+            if (!Directory.Exists(store)) return null;
+            return new DirectoryInfo(store).EnumerateFiles("*.jsonl")
+                .Where(f => Guid.TryParse(Path.GetFileNameWithoutExtension(f.Name), out _))
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .Select(f => Path.GetFileNameWithoutExtension(f.Name))
+                .FirstOrDefault();
+        }
+        catch (Exception ex) { Log.Write("Couldn't list Claude Code conversations: " + ex.Message); return null; }
+    }
+
     /// <summary>Anthropic's Claude Code installer, run in PowerShell (shown in a tab so it can be watched).</summary>
     public static ShellInfo ClaudeCodeInstaller()
     {

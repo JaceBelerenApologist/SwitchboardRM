@@ -63,9 +63,13 @@ Primary user: the maintainer, an experienced IT administrator who signs in to AW
   **Only when the maintainer explicitly says to push** (that time), run `git-release.ps1`
   (`powershell -ExecutionPolicy Bypass -File .\git-release.ps1`): never a plain `git push`. Never tag, publish a
   release by other means, or touch GitHub settings.
-- **Building is fine, any time it helps:** `dotnet build` to check compiling, and `.\publish.cmd` when a binary is
-  needed. `publish.cmd` always exists and must always end with a working `output\SwitchboardRM.exe`; after running it,
-  check the exe is there (and fix the cause if it isn't).
+- **Build with `publish.cmd`:** after making a change, build it with `.\publish.cmd` (it runs `dotnet publish`; it
+  ends with `pause`, so run it as `cmd /c "publish.cmd < nul"`) rather than `dotnet build`: that puts the change in
+  `output\SwitchboardRM.exe`, the copy the maintainer runs and tests on their own PC. They don't use the GitHub
+  Actions build. `publish.cmd` always exists and must always end with a working `output\SwitchboardRM.exe`; after
+  running it, check the exe is there (and fix the cause if it isn't).
+- **A push request means it's already tested:** the maintainer tests the `publish.cmd` build on their own device
+  before asking for a push. When they say push, run `git-release.ps1` straight away: don't build again first.
 - **Don't install or remove software on the maintainer's PC unless asked.**
 - Answers: direct, structured, no filler. Explain the "why" briefly; give exact commands/paths when action is needed.
   Wording in the app's UI: plain English, specific, honest about limits (see section 8).
@@ -78,7 +82,8 @@ All from the project folder, on Windows, with the **.NET 10 SDK**.
 
 | Task | Command |
 |---|---|
-| Build (catches compile errors: run it before saying a change is done) | `dotnet build` |
+| Build after a change (the maintainer's test copy; run it before saying a change is done) | `.\publish.cmd` (see section 2) |
+| Compile check only | `dotnet build` |
 | Run (development) | `dotnet run` (uses the project's own `tools\` folder in place) |
 | Publish (self-contained single file) | `.\publish.cmd` → `output\SwitchboardRM.exe` + `output\tools\` + `output\fonts\` |
 | Collect bundled tools into `tools\` | `powershell -ExecutionPolicy Bypass -File .\collect-tools.ps1` |

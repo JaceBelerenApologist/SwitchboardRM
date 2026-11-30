@@ -19,6 +19,7 @@ internal sealed class Session
     public bool VncTriedSaved;   // the saved VNC password was already offered this time
     public string VncProblem = "";
     public string StartFolder;   // local shells: the folder it started in (saved with the tab)
+    public string ClaudeSession; // Claude Code: this tab's conversation ID (saved with the tab, resumed next time)
     public bool Docked;          // in the docked-terminal panel under the tabs, not a tab of its own (popped out: where it goes back to)
     public TabPage Page;
     public PopoutForm Popout;    // in a window of its own: the controls are in Popout.Body, Page is out of the strips
@@ -2372,6 +2373,7 @@ internal sealed class MainForm : Form
             tab.Kind = "shell";
             tab.ShellId = s.Inst.Type;
             tab.Folder = s.StartFolder;
+            tab.ClaudeSession = s.ClaudeSession;
         }
         else
         {
@@ -2504,19 +2506,16 @@ internal sealed class MainForm : Form
             await OpenClaudeWebAsync();
             return _sessions.FirstOrDefault(x => x.Web != null)?.Page;
         }
-        ShellInfo shell;
-        if (tab.ShellId == "claude-code")
-        {
-            // Claude Code: pick up its last conversation (claude --continue)
-            var cc = Shells.ClaudeCode();
-            shell = cc == null ? null : cc with { CommandLine = cc.CommandLine + " --continue" };
-        }
-        else shell = Shells.Find(tab.ShellId);
-        if (shell == null) { Log.Write($"Restore: {tab.Name} wasn't reopened ({tab.ShellId} isn't available now)"); return null; }
-        // the folder it started in, so Claude Code's --continue picks up that folder's last conversation. Tabs saved
-        // before 3.25.0 have none: they started in the user folder
+        // the folder it started in (Claude Code keeps conversations per folder). Tabs saved before 3.25.0 have none:
+        // they started in the user folder
         string folder = string.IsNullOrEmpty(tab.Folder) ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) : tab.Folder;
-        await OpenShellAsync(shell, tab.Docked, SessionRestore.ReadScrollback(tab), folder);
+        bool claude = tab.ShellId == "claude-code";
+        var shell = claude ? Shells.ClaudeCode() : Shells.Find(tab.ShellId);
+        if (shell == null) { Log.Write($"Restore: {tab.Name} wasn't reopened ({tab.ShellId} isn't available now)"); return null; }
+        // Claude Code: back to this tab's own conversation (OpenShellAsync resumes it, or starts fresh if it was never
+        // used). Tabs saved before 3.25.1 didn't record one: take the folder's newest
+        string claudeSession = claude ? tab.ClaudeSession ?? Shells.LatestClaudeConversation(folder) : null;
+        await OpenShellAsync(shell, tab.Docked, SessionRestore.ReadScrollback(tab), folder, claudeSession);
         return _sessions.LastOrDefault(x => x.Kind == Protocol.Local && x.Web == null)?.Page;
     }
 
@@ -2966,7 +2965,8 @@ internal sealed class MainForm : Form
     /// </summary>
     /// <param name="replay">Restored output from the last session, shown dimmed above the new shell.</param>
     /// <param name="folder">Folder to start in instead (a project, or a restored tab's); a Claude Code tab in a project is named after it.</param>
-    private async Task OpenShellAsync(ShellInfo shell, bool docked = false, string replay = null, string folder = null)
+    /// <param name="claudeSession">Claude Code: the conversation to go back to (a restored tab's); null = a new one.</param>
+    private async Task OpenShellAsync(ShellInfo shell, bool docked = false, string replay = null, string folder = null, string claudeSession = null)
     {
         docked |= _settings.DockNewTerminals;   // Settings > Terminal & SSH > Open new terminals docked
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -2999,6 +2999,10 @@ internal sealed class MainForm : Form
         });
         page.Controls.Add(term);
         var session = new Session { Inst = inst, Kind = Protocol.Local, Term = term, Page = page, Docked = docked, StartFolder = folder };
+        // Claude Code: each tab has its own conversation ID, so a restart or restore goes back to that conversation
+        // (not just the folder's newest, which another tab in the same folder may own)
+        if (claude) session.ClaudeSession = claudeSession ?? Guid.NewGuid().ToString();
+        string CommandLine() => claude ? shell.CommandLine + Shells.ClaudeSessionArgs(session.ClaudeSession) : ShellCommandLine(shell);
         _sessions.Add(session);
         if (docked)
         {
@@ -3018,7 +3022,7 @@ internal sealed class MainForm : Form
         {
             page.Text = ThemedTabControl.IconSpace + name;
             term.Reset();
-            term.Run(ShellCommandLine(shell), folder, ShellEnvironment());
+            term.Run(CommandLine(), folder, ShellEnvironment());
         };
 
         try
@@ -3037,7 +3041,7 @@ internal sealed class MainForm : Form
             return;
         }
         if (!string.IsNullOrEmpty(replay)) term.Replay(replay, _restoredFrom);
-        term.Run(ShellCommandLine(shell), folder, ShellEnvironment());
+        term.Run(CommandLine(), folder, ShellEnvironment());
         term.FocusTerminal();
         SetStatus(missing != null
             ? $"{missing} isn't there (moved, renamed, or on a drive that isn't connected), so {name} started in your user folder."
