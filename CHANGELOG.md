@@ -3,6 +3,13 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.26.1 (2026-12-01)
+
+- Fixed: hovering over a saved connection's tab always showed "Status: Checking ..." in yellow, and it never changed.
+  The cause: the tab's tooltip used the server's details from the moment it connected, before the reachability check
+  had answered, and that check only updates the server list. The tab tooltip now shows the server as the list has it
+  now. This also keeps AWS tabs' status, state and addresses current after the list refreshes.
+
 ## 3.26.0 (2026-12-01)
 
 - Server tooltips (in the server list and on AWS tabs) now show the server's IP addresses: the private IP, and the

@@ -2526,7 +2526,8 @@ internal sealed class MainForm : Form
     private Instance FindTarget(TabState tab)
     {
         if (tab.SavedId.Length > 0)
-            return _saved.FirstOrDefault(c => c.Id == tab.SavedId) is { } c ? ConnectionStore.ToInstance(c, null) : null;
+            return _saved.FirstOrDefault(c => c.Id == tab.SavedId) is { } c
+                ? ConnectionStore.ToInstance(c, _reachable.TryGetValue(c.Id, out var ok) ? ok : null) : null;
         return _aws.FirstOrDefault(i => i.Id == tab.InstanceId);
     }
 
@@ -4508,7 +4509,9 @@ internal sealed class MainForm : Form
         var s = _sessions.FirstOrDefault(x => x.Page == page);
         if (s != null && s.Kind is Protocol.Rdp or Protocol.Ssh or Protocol.Vnc)
         {
-            var tip = TipFor(s.Inst);
+            // the server as the list has it now: s.Inst is a copy from when the tab connected, so its status never moves
+            // on (a saved connection's stayed at "Checking ..." for good, since its reachability check comes later)
+            var tip = TipFor(_all.FirstOrDefault(x => x.Id == s.Inst.Id) ?? s.Inst);
             string how = (s.Kind switch { Protocol.Rdp => "Remote Desktop", Protocol.Ssh => "SSH", _ => "VNC" }) +
                          (s.Inst.IsSaved ? "" : " through Session Manager") + (s.AsUser != null ? $", as {s.AsUser}" : "");
             string state = TabStateText(s);
