@@ -10,6 +10,7 @@ internal sealed class Instance
     public string Id = "";
     public string Region = "";
     public string Ip = "";
+    public string PublicIp = "";   // EC2's public IPv4 (or Elastic IP), if it has one
     public string Platform = "";
     public string Os = "";       // short name, e.g. "Windows Server 2025" or "Ubuntu 22.04"
     public string OsFull = "";   // what Systems Manager reports, e.g. "Microsoft Windows Server 2025 Datacenter"

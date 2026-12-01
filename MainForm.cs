@@ -1068,7 +1068,7 @@ internal sealed class MainForm : Form
                (_savedView || !_chkWin.Checked || i.Platform == "Windows") &&
                (!_chkOffline.Checked || i.Online || _actions.ContainsKey(i.Id)) && // keep servers we're starting in view
                (q.Length == 0 ||
-                $"{i.Name} {i.Type} {i.Os} {i.Id} {i.Ip} {i.Region} {StatusOf(i)} {i.Tags} {i.Saved?.Group} {i.Saved?.Description}".Contains(q, StringComparison.OrdinalIgnoreCase));
+                $"{i.Name} {i.Type} {i.Os} {i.Id} {i.Ip} {i.PublicIp} {i.Region} {StatusOf(i)} {i.Tags} {i.Saved?.Group} {i.Saved?.Description}".Contains(q, StringComparison.OrdinalIgnoreCase));
     }
 
     private void RebuildList()
@@ -1265,7 +1265,10 @@ internal sealed class MainForm : Form
     private static Protocol DefaultProtocol(Instance i) =>
         i.IsSaved ? i.Saved.Kind : i.Platform == "Windows" ? Protocol.Rdp : Protocol.Ssh;
 
-    private async Task ConnectAsync(Instance inst, Protocol? want = null, string asUser = null, string asPassword = "", string replay = null)
+    /// <param name="into">A restore placeholder whose tab this connection takes over (null = a new tab).</param>
+    /// <param name="quietly">With <paramref name="into"/>: in the background, leaving the selected tab as it is.</param>
+    private async Task ConnectAsync(Instance inst, Protocol? want = null, string asUser = null, string asPassword = "", string replay = null,
+        TabPage into = null, bool quietly = false)
     {
         var protocol = want ?? DefaultProtocol(inst);
         string openingKey = $"{inst.Id}|{protocol}|{asUser}";
@@ -1304,12 +1307,12 @@ internal sealed class MainForm : Form
             }
             if (protocol == Protocol.Ssh)
             {
-                await OpenSshAsync(inst, asUser, replay);
+                await OpenSshAsync(inst, asUser, replay, into, quietly);
                 return;
             }
             if (protocol == Protocol.Vnc)
             {
-                await OpenVncAsync(inst);
+                await OpenVncAsync(inst, into, quietly);
                 return;
             }
 
@@ -1358,7 +1361,7 @@ internal sealed class MainForm : Form
                 if (_sessions.FirstOrDefault(x => x.Rdp == host)?.Popout == null) SwitchTab(direction < 0 ? -1 : +1);
             };
             page.Controls.Add(host);
-            page = ShowSessionTab(page);   // replacing a placeholder: its own tab is reused
+            page = ShowSessionTab(page, into, quietly);   // replacing a placeholder: its own tab is reused
 
             var session = new Session { Inst = inst, Tunnel = tunnel, Rdp = host, Page = page, AsUser = asUser, AsPassword = asPassword ?? "" };
             host.Disconnected += (reason, extended) => { session.DisconnectReason = reason; session.ExtendedReason = extended; };
@@ -2237,7 +2240,7 @@ internal sealed class MainForm : Form
     // ---------------------------------------------------------------- VNC
 
     /// <summary>A VNC tab: through a Session Manager tunnel to port 5900 for an AWS server, or straight to a saved address.</summary>
-    private async Task OpenVncAsync(Instance inst)
+    private async Task OpenVncAsync(Instance inst, TabPage into = null, bool quietly = false)
     {
         Tunnel tunnel = null;
         if (!inst.IsSaved)
@@ -2259,7 +2262,7 @@ internal sealed class MainForm : Form
         page.Controls.Add(host);
         var session = new Session { Inst = inst, Kind = Protocol.Vnc, Tunnel = tunnel, Vnc = host, Page = page };
         _sessions.Add(session);
-        page = ShowSessionTab(page);   // replacing a placeholder: its own tab is reused
+        page = session.Page = ShowSessionTab(page, into, quietly);   // replacing a placeholder: its own tab is reused
 
         host.CredentialsRequired += needUser => BeginInvoke(() => VncSignIn(session, needUser));
         host.SecurityFailure += reason => { session.VncTriedSaved = true; session.VncProblem = reason.Length > 0 ? reason : "The password wasn't accepted."; };
@@ -2527,7 +2530,8 @@ internal sealed class MainForm : Form
         return _aws.FirstOrDefault(i => i.Id == tab.InstanceId);
     }
 
-    private async Task<TabPage> RestoreRemoteAsync(TabState tab)
+    /// <param name="into">The placeholder whose tab it takes over (null = a new tab).</param>
+    private async Task<TabPage> RestoreRemoteAsync(TabState tab, TabPage into = null, bool quietly = false)
     {
         var inst = FindTarget(tab);
         if (inst == null)
@@ -2536,7 +2540,7 @@ internal sealed class MainForm : Form
             return null;
         }
         var protocol = tab.Kind == "ssh" ? Protocol.Ssh : tab.Kind == "vnc" ? Protocol.Vnc : Protocol.Rdp;
-        await ConnectAsync(inst, protocol, tab.AsUser, "", tab.Kind == "ssh" ? SessionRestore.ReadScrollback(tab) : null);
+        await ConnectAsync(inst, protocol, tab.AsUser, "", tab.Kind == "ssh" ? SessionRestore.ReadScrollback(tab) : null, into, quietly);
         var s = _sessions.LastOrDefault(x => x.Inst.Id == inst.Id && x.Kind == protocol && x.AsUser == tab.AsUser);
         if (s != null && tab.Docked && s.Term != null && !s.Docked) DockSession(s);
         return s?.Page;
@@ -2573,9 +2577,7 @@ internal sealed class MainForm : Form
         return page;
     }
 
-    // a placeholder being reconnected: the new tab takes its place (and, in the background, isn't left selected)
-    private TabPage _replacing;
-    private bool _replacingQuietly;
+    // placeholders being reconnected now (so a click while the background pass reaches one doesn't connect it twice)
     private readonly HashSet<TabPage> _activating = new();
 
     private const int WM_SETREDRAW = 0x000B;
@@ -2610,11 +2612,14 @@ internal sealed class MainForm : Form
     /// A new remote tab (Remote Desktop, SSH, VNC) into the strip, selected. Replacing a placeholder, the connection
     /// moves into the placeholder's own tab instead: same tab, same place, nothing inserted, removed or re-selected, so
     /// nothing on screen is repainted but the tab's title. Returns the tab the session lives in (use it from then on).
+    /// The placeholder is passed down by each connect (never a shared field): connects overlap (the background batches,
+    /// Reconnect now, connecting from the server list), and a shared one put one server's session in another's tab.
     /// </summary>
-    private TabPage ShowSessionTab(TabPage page)
+    /// <param name="slot">The placeholder to take over, or null for a new tab.</param>
+    /// <param name="quietly">In the background: leave the selected tab as it is.</param>
+    private TabPage ShowSessionTab(TabPage page, TabPage slot, bool quietly)
     {
-        var slot = _replacing;
-        if (slot == null || !_tabs.TabPages.Contains(slot))
+        if (slot == null || !_tabs.TabPages.Contains(slot) || !_placeholders.ContainsKey(slot))
         {
             _tabs.TabPages.Add(page);
             _tabs.Visible = true;
@@ -2629,7 +2634,7 @@ internal sealed class MainForm : Form
         slot.Tag = page.Tag;
         slot.BackColor = page.BackColor;
         page.Dispose();
-        if (_tabs.SelectedTab == slot || !_replacingQuietly) { _tabs.SelectedTab = slot; return slot; }
+        if (_tabs.SelectedTab == slot || !quietly) { _tabs.SelectedTab = slot; return slot; }
 
         // in the background: create the controls' windows without showing the tab (the RDP control needs one to connect)
         _createdHidden.Add(slot);   // the first time it's shown, ReviveHiddenTab brings its display up
@@ -2683,12 +2688,8 @@ internal sealed class MainForm : Form
         try
         {
             // the new tab goes in the placeholder's place (ShowSessionTab), then the placeholder goes: nothing moves
-            bool wasSelected = _tabs.SelectedTab == page;
-            _replacing = page;
-            _replacingQuietly = background && !wasSelected;
-            TabPage opened;
-            try { opened = await RestoreRemoteAsync(tab); }
-            finally { _replacing = null; }
+            bool quietly = background && _tabs.SelectedTab != page;
+            var opened = await RestoreRemoteAsync(tab, page, quietly);
             if (opened == null || !_tabs.TabPages.Contains(opened))
             {
                 if (_placeholders.ContainsKey(page) && page.Controls.Find(PlaceholderTextName, true).FirstOrDefault() is Label failed)
@@ -3052,7 +3053,7 @@ internal sealed class MainForm : Form
     // ---------------------------------------------------------------- SSH
 
     /// <summary>Open an SSH terminal tab: tunnel to port 22 for AWS servers (direct for saved ones), then ssh.exe.</summary>
-    private async Task OpenSshAsync(Instance inst, string asUser = null, string replay = null)
+    private async Task OpenSshAsync(Instance inst, string asUser = null, string replay = null, TabPage into = null, bool quietly = false)
     {
         if (Tools.Ssh == null)
         {
@@ -3089,7 +3090,7 @@ internal sealed class MainForm : Form
         }
         else
         {
-            page = ShowSessionTab(page);   // replacing a placeholder: its own tab is reused
+            page = session.Page = ShowSessionTab(page, into, quietly);   // replacing a placeholder: its own tab is reused
         }
         term.SessionEnded += _ =>
         {
@@ -4448,6 +4449,7 @@ internal sealed class MainForm : Form
           (string.IsNullOrWhiteSpace(i.Saved.Description) ? "" : "\n\n" + i.Saved.Description)
         : 
         $"{i.Name}\nInstance ID: {i.Id}" + (string.IsNullOrEmpty(i.Region) ? "" : $"   Region: {i.Region}") +
+        (string.IsNullOrEmpty(i.Ip) ? "" : $"\n{(i.IsEc2 ? "Private IP" : "IP address")}: {i.Ip}") + (string.IsNullOrEmpty(i.PublicIp) ? "" : $"   Public IP: {i.PublicIp}") +
         $"\n{i.Type}  {i.OsFull}\nStatus: {StatusOf(i)}" +
         $"\nEC2 state: {(i.State.Length > 0 ? i.State : "n/a")}   Systems Manager: {(i.Managed ? i.Ping : "not managed")}" +
         (i.Tags.Length > 0 ? "\n" + i.Tags.Replace("; ", "\n") : "");
@@ -4469,6 +4471,9 @@ internal sealed class MainForm : Form
         tip.Subtitle = string.Join("  ·  ", new[] { i.Type, i.OsFull }.Where(x => !string.IsNullOrWhiteSpace(x)));
         tip.Rows.Add(("Status", status, StatusColor(status)));
         tip.Rows.Add(("Instance ID", i.Id, null));
+        // a non-EC2 machine's address is whatever its SSM agent reports, so not necessarily a private one
+        if (!string.IsNullOrEmpty(i.Ip)) tip.Rows.Add((i.IsEc2 ? "Private IP" : "IP address", i.Ip, null));
+        if (!string.IsNullOrEmpty(i.PublicIp)) tip.Rows.Add(("Public IP", i.PublicIp, null));
         if (!string.IsNullOrEmpty(i.Region)) tip.Rows.Add(("Region", i.Region, null));
         tip.Rows.Add(("EC2 state", i.State.Length > 0 ? i.State : "n/a", StatusColor(i.State)));
         tip.Rows.Add(("Systems Manager", i.Managed ? i.Ping : "not managed", StatusColor(i.Managed ? i.Ping : "not managed")));

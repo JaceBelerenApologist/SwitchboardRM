@@ -3,6 +3,21 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.26.0 (2026-12-01)
+
+- Server tooltips (in the server list and on AWS tabs) now show the server's IP addresses: the private IP, and the
+  public IP when it has one. For a machine that isn't in EC2, it's the address its Systems Manager agent reports. The
+  list's search box also finds servers by public IP.
+- Fixed: restoring tabs at start-up could put one server's session in another server's tab, and that other server's
+  tab disappeared. The cause: the tab a reconnect should take over was kept in one shared setting, and connections
+  overlap. While one restored tab was still opening its tunnel, another connection (the next restored tab, Reconnect
+  now, or a server opened from the list) used and cleared that setting, so the first session landed in the wrong tab.
+  The tidy-up afterwards then closed the tab that now held it. Each connection now carries its own target tab, so
+  connections can't mix them up.
+- Fixed: an SSH or VNC tab reconnected from a placeholder at start-up (or with Reconnect now) was still treated as a
+  placeholder. Closing it removed the tab but left the connection running in the background. The cause: Switchboard
+  was still pointing at the temporary tab the connection had started in, not the tab it moved into.
+
 ## 3.25.1 (2026-11-30)
 
 - Fixed: a Claude Code tab sometimes didn't come back when Switchboard restarted. It said "No conversation found to

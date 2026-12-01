@@ -502,6 +502,7 @@ internal static class InventoryService
             Type = e?.InstanceType?.Value ?? "",
             Region = region,
             Ip = m?.IPAddress ?? e?.PrivateIpAddress ?? "",
+            PublicIp = e?.PublicIpAddress ?? "",
             Platform = platform,
             Os = OsNames.Friendly(osName, osVersion, platform),
             OsFull = string.Join(" ", new[] { osName, osVersion }.Where(x => !string.IsNullOrEmpty(x))),
