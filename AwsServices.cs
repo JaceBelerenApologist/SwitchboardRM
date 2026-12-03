@@ -353,7 +353,16 @@ internal static class Aws
     public static void SetConfigValues(string profile, IDictionary<string, string> values)
     {
         string name = Name(profile);
-        string header = name.Equals("default", StringComparison.OrdinalIgnoreCase) ? "default" : "profile " + name;
+        SetSectionValues(name.Equals("default", StringComparison.OrdinalIgnoreCase) ? "default" : "profile " + name, values);
+    }
+
+    /// <summary>
+    /// SetConfigValues for any section of ~/.aws/config by its header without brackets ("profile dev", "default",
+    /// "sso-session corp"): used by Import settings, which brings SSO sessions as well as profiles.
+    /// </summary>
+    public static void SetSectionValues(string header, IDictionary<string, string> values)
+    {
+        header = System.Text.RegularExpressions.Regex.Replace(header.Trim(), @"\s+", " ");
         string path = ConfigPath;
         var lines = File.Exists(path) ? File.ReadAllLines(path).ToList() : new List<string>();
         var pending = new Dictionary<string, string>(values, StringComparer.OrdinalIgnoreCase);

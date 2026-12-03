@@ -117,7 +117,8 @@ internal sealed class RdpHost : AxHost
 
     /// <summary>Configure the control and start connecting.</summary>
     /// <param name="direct">A plain connection straight to the server (not through an AWS tunnel on localhost).</param>
-    public void Start(string server, int port, string user, string password, bool direct = false)
+    /// <param name="windowsKeys">Send Windows key combinations to the session (Settings: RdpWindowsKeys).</param>
+    public void Start(string server, int port, string user, string password, bool direct = false, bool windowsKeys = false)
     {
         object rdp = GetOcx() ?? throw new InvalidOperationException("The RDP control is not ready yet.");
         var size = DesktopSize(ClientSize);
@@ -148,6 +149,7 @@ internal sealed class RdpHost : AxHost
         // Ctrl+Alt+Left / Ctrl+Alt+Right hand the keyboard back to Switchboard (next / previous tab)
         Try(() => Set(adv, "HotKeyFocusReleaseLeft", 0x25));   // VK_LEFT
         Try(() => Set(adv, "HotKeyFocusReleaseRight", 0x27));  // VK_RIGHT
+        SetWindowsKeys(rdp, windowsKeys);
 
         if (!string.IsNullOrEmpty(password))
         {
@@ -161,6 +163,31 @@ internal sealed class RdpHost : AxHost
 
         Call(rdp, "Connect");
         _lastSent = size;
+    }
+
+    /// <summary>
+    /// Where Windows key combinations (Win+R, Alt+Tab, Win+E ...) go while the session has the keyboard: the remote
+    /// computer (KeyboardHookMode 1), or Windows' default, the remote computer only in full screen (2). Switchboard never
+    /// puts the control in full screen (pop-out full screen is a borderless window), so 2 means "this PC" in practice.
+    /// Ctrl+Alt+Del and Win+L always stay on this PC. The control reads it when connecting; set while connected, it may
+    /// only apply from the next connection.
+    /// </summary>
+    public bool SetWindowsKeys(bool toRemote) => GetOcx() is { } rdp && SetWindowsKeys(rdp, toRemote);
+
+    private static bool SetWindowsKeys(object rdp, bool toRemote)
+    {
+        foreach (var n in new[] { "SecuredSettings3", "SecuredSettings2" })
+        {
+            try
+            {
+                if (Get(rdp, n) is not { } secured) continue;
+                Set(secured, "KeyboardHookMode", toRemote ? 1 : 2);
+                return true;
+            }
+            catch { /* older interface missing: try the next */ }
+        }
+        Log.Write("Remote Desktop: couldn't set where Windows key combinations go (no secured settings on this control)");
+        return false;
     }
 
     /// <summary>Subscribe to the control's events once it exists.</summary>

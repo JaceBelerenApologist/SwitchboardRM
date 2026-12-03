@@ -3,6 +3,33 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.27.0 (2026-12-03)
+
+- Export and import settings: File > Export settings and connections, and File > Import settings and connections
+  (also in Settings > About > Backup). One `.sbexport` file can hold any of these, ticked in the export window:
+  - Settings: appearance, fonts, list columns, regions, SSH, recent commands, New server defaults and the rest. Things
+    that belong to one PC are left out: the window's position, update-check details, and which AWS profile is in use.
+  - Saved connections.
+  - AWS profiles: each profile's sign-in settings from `~/.aws/config` (Microsoft or SSO, with SSO sessions). AWS keys
+    are never exported.
+  - Open tabs: importing opens them next to the tabs already open.
+  - Saved passwords (RDP and VNC, off by default): encrypted with a password you choose (AES-256), which import asks
+    for. Windows Credential Manager's own encryption only works for your account on your PC, so this is the only way
+    they can move.
+- Importing shows what the file holds and lets you choose what to bring in. Saved connections can be added (updating
+  ones you already have) or replace your list. AWS profiles are added or updated, and your other profiles stay. Before
+  anything changes, the current saved connections and `~/.aws/config` are copied to `*.switchboard-backup` files.
+  Settings apply straight away.
+
+- Send Windows keys to Remote Desktop: a new switch in the View menu and in Settings > RDP credentials > Keyboard.
+  When it's on, Windows key combinations such as Win+R, Win+E and Alt+Tab go to the Remote Desktop session you're in,
+  whether it's docked, in a tab or popped out, instead of opening things on your own PC. Until now they only reached
+  the session in full screen (Windows' default), and Switchboard's tabs never are. It's off by default.
+  - Ctrl+Alt+Del and Win+L always stay on your PC (Windows reserves them). Ctrl+Alt+End still sends Ctrl+Alt+Del to
+    the session.
+  - Ctrl+Alt+Left / Right still switch tabs.
+  - Remote Desktop reads this when it connects, so tabs already open may need Reconnect to follow a change.
+
 ## 3.26.1 (2026-12-01)
 
 - Fixed: hovering over a saved connection's tab always showed "Status: Checking ..." in yellow, and it never changed.

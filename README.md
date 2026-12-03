@@ -28,12 +28,17 @@ can reach it, without opening the AWS console.
   VNC (screen sharing) for saved connections, and for AWS servers from their right-click menu.
 - AWS servers through Session Manager; any other machine directly (saved connections, or a one-off "connect to a
   computer"). Import connections from RDCMan, mRemoteNG, `.rdp` files and PuTTY.
+- **Export and import** settings, saved connections, AWS profiles (never AWS keys), open tabs and, optionally, saved
+  passwords (encrypted with a password you choose) as one `.sbexport` file: File > Export / Import settings and
+  connections.
 - **Connect as**: another user for one connection, in a tab of its own.
 - **Port forwarding** through a server: any port on it (SQL Server, HTTPS, WinRM ...) or on a host behind it (an RDS
   database, an internal site), as `localhost:<port>` on your PC.
 - A lost connection (network change, sleep, a server restart) **reconnects in the same tab**; Windows keeps the
   session, so you land back where you were. Tabs can also be reconnected from their right-click menu.
 - **Send Ctrl+Alt+Del** to a Remote Desktop session from its tab's menu (or Ctrl+Alt+End inside it).
+- **Send Windows keys to Remote Desktop** (View menu, or Settings > RDP credentials > Keyboard): when on, Win+R,
+  Win+E, Alt+Tab and other Windows key combinations go to the session you're in, not to your own PC.
 
 **Tabs and terminals**
 - Local shells in tabs: Command Prompt, Windows PowerShell, PowerShell 7, Git Bash and WSL distributions, each with
@@ -187,6 +192,9 @@ Then click **Sign in**.
 - Direct Remote Desktop connections verify the server certificate and warn if it can't be verified, like `mstsc`.
 - Updates are only installed if the download is signed by the same publisher as the running copy.
 - Terminal output is only kept on disk if you turn that on (Settings > Terminal & SSH), and only until the next close.
+- An export file (`.sbexport`) is a zip of plain JSON: it lists your servers, so keep it private. AWS keys are never in
+  it. Saved passwords are only included if you tick them, encrypted with AES-256-GCM using a key derived from your
+  export password (PBKDF2-SHA256, 600,000 iterations).
 
 ## How this was built
 

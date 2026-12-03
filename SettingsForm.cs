@@ -16,6 +16,9 @@ internal sealed class SettingsForm : Form
     public bool SignInRequested { get; private set; }
     /// <summary>About > Check for updates now: done by the main window once Settings closes.</summary>
     public bool UpdateCheckRequested { get; private set; }
+    /// <summary>About > Backup: export or import, done by the main window once Settings closes.</summary>
+    public bool ExportRequested { get; private set; }
+    public bool ImportRequested { get; private set; }
     /// <summary>Profiles removed while Settings was open (the toolbar mustn't keep showing them).</summary>
     public List<string> RemovedProfiles { get; } = new();
     /// <summary>The regions to scan were changed.</summary>
@@ -577,6 +580,13 @@ internal sealed class SettingsForm : Form
             _txtCredPass,
             ButtonRow(save, makeDefault, delete),
             _lblCredMsg,
+
+            Heading("Keyboard"),
+            TrayCheckBox("Send Windows keys to Remote Desktop", () => _settings.RdpWindowsKeys, on => _settings.RdpWindowsKeys = on),
+            Muted("On: Windows key combinations such as Win+R, Win+E and Alt+Tab go to the Remote Desktop session you're in, " +
+                  "docked, in a tab or popped out. Off: they act on this PC. Ctrl+Alt+Del and Win+L always stay on this PC " +
+                  "(Ctrl+Alt+End sends Ctrl+Alt+Del to the session). Also in View > Send Windows keys to Remote Desktop. " +
+                  "Tabs already open may need Reconnect to follow a change."),
         });
         _lblCredMsg.Margin = new Padding(0, 10, 0, 0);
         return page;
@@ -1118,6 +1128,12 @@ internal sealed class SettingsForm : Form
             Muted("Build new servers, resize them, back them up, patch them and run commands across several at once, all " +
                   "without opening the AWS console. And next time, your tabs and layout are right where you left them."),
             Muted(AppInfo.Copyright),
+
+            Heading("Backup"),
+            Muted("Settings, saved connections, AWS profiles (never AWS keys), open tabs and, if you choose, saved passwords " +
+                  "(encrypted with a password), in one file for another PC or a fresh install. Also in the File menu."),
+            Link("Export settings and connections ...", () => { ExportRequested = true; Close(); }),
+            Link("Import settings and connections ...", () => { ImportRequested = true; Close(); }),
 
             Heading("Links"),
             Link("What's new in this version", ShowChangelog),

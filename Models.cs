@@ -151,6 +151,9 @@ internal sealed class AppSettings
     public bool DockNewTerminals { get; set; }
     /// <summary>Reopen the tabs that were open when Switchboard last closed.</summary>
     public bool RestoreTabs { get; set; } = true;
+    /// <summary>Windows key combinations (Win+R, Alt+Tab ...) go to the Remote Desktop session that has focus, in any view.
+    /// Off: Windows' default, the remote computer only in full screen (which Switchboard's tabs never are).</summary>
+    public bool RdpWindowsKeys { get; set; }
     /// <summary>Also keep terminals' output (written to this PC until the next close) and show it again.</summary>
     public bool RestoreScrollback { get; set; }
     /// <summary>Check GitHub for a newer release (at most daily). An administrator can turn this off by policy.</summary>

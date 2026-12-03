@@ -98,6 +98,7 @@ internal sealed class MainForm : Form
     private readonly MenuStrip _menu = new();
     private readonly ToolStripMenuItem _miDark = new("Dark mode");
     private readonly ToolStripMenuItem _miList = new("Server list") { Checked = true, ShortcutKeys = Keys.Control | Keys.L };
+    private readonly ToolStripMenuItem _miWinKeys = new("Send &Windows keys to Remote Desktop");
 
     // left side
     private readonly TextBox _txtSearch = new();
@@ -378,6 +379,8 @@ internal sealed class MainForm : Form
         file.DropDownItems.Add(_miShellMenu);
         file.DropDownItems.Add(new ToolStripSeparator());
         file.DropDownItems.Add(ImportMenu());
+        file.DropDownItems.Add(new ToolStripMenuItem("E&xport settings and connections ...", null, (_, _) => ExportSettings()));
+        file.DropDownItems.Add(new ToolStripMenuItem("Im&port settings and connections ...", null, async (_, _) => await ImportSettingsAsync()));
         file.DropDownItems.Add(new ToolStripMenuItem("Open &log folder", null, (_, _) => OpenLogs()));
         file.DropDownItems.Add(new ToolStripSeparator());
         file.DropDownItems.Add(new ToolStripMenuItem("E&xit", null, (_, _) => ExitApp()));
@@ -388,6 +391,13 @@ internal sealed class MainForm : Form
         view.DropDownItems.Add(new ToolStripSeparator());
         view.DropDownItems.Add(_miDark);
         view.DropDownItems.Add(_miList);
+        view.DropDownItems.Add(_miWinKeys);
+        _miWinKeys.Click += (_, _) =>
+        {
+            _settings.RdpWindowsKeys = !_settings.RdpWindowsKeys;
+            _settings.Save();
+            ApplyWindowsKeys();
+        };
         view.DropDownItems.Add(new ToolStripSeparator());
         var miNextTab = new ToolStripMenuItem("&Next tab", null, (_, _) => SwitchTab(+1)) { ShortcutKeyDisplayString = "Ctrl+Tab" };
         var miPrevTab = new ToolStripMenuItem("&Previous tab", null, (_, _) => SwitchTab(-1)) { ShortcutKeyDisplayString = "Ctrl+Shift+Tab" };
@@ -399,6 +409,7 @@ internal sealed class MainForm : Form
             miCloseTab.Enabled = _tabs.TabCount > 0;
             _miDock.Enabled = _dockTabs.TabCount > 0;
             _miDock.Checked = _dockTabs.TabCount > 0 && !_dockSplit.Panel2Collapsed && !_dockMinimized;
+            _miWinKeys.Checked = _settings.RdpWindowsKeys;
         };
         view.DropDownItems.Add(new ToolStripSeparator());
         view.DropDownItems.Add(new ToolStripMenuItem("&Refresh server list", null, async (_, _) => await RefreshAsync())
@@ -2398,6 +2409,14 @@ internal sealed class MainForm : Form
         if (saved == null || saved.Tabs.Count == 0) return;
         _restoredFrom = saved.SavedAt;
         Log.Write($"Restoring {saved.Tabs.Count} tab(s) from {saved.SavedAt:yyyy-MM-dd HH:mm}");
+        await OpenTabsAsync(saved);
+    }
+
+    /// <summary>
+    /// Open saved tabs (start-up, or File > Import settings): the same way as restoring, next to any tabs already open.
+    /// </summary>
+    private async Task OpenTabsAsync(SavedTabs saved)
+    {
         var selected = saved.Selected >= 0 && saved.Selected < saved.Tabs.Count ? saved.Tabs[saved.Selected] : null;
         TabPage selectPage = null;
         int reconnects = ReconnectAtStart;
@@ -3247,7 +3266,7 @@ internal sealed class MainForm : Form
             try
             {
                 s.Rdp.CreateControl();
-                s.Rdp.Start(server, port, user, password, direct);
+                s.Rdp.Start(server, port, user, password, direct, _settings.RdpWindowsKeys);
                 return;
             }
             catch (Exception ex) when (ex is AxHost.InvalidActiveXStateException || ex is InvalidOperationException)
@@ -3525,12 +3544,13 @@ internal sealed class MainForm : Form
     {
         if (OwnedForms.OfType<SettingsForm>().FirstOrDefault() is { } open) { open.Activate(); return; }
 
-        bool keepBefore = _settings.KeepSignedIn;
+        bool keepBefore = _settings.KeepSignedIn, winKeysBefore = _settings.RdpWindowsKeys;
         using var f = new SettingsForm(_settings, Profile, _cboProfile.Items.Cast<object>().Select(o => o.ToString()).Where(o => o != AddProfileItem), ApplyAppearance, page,
             awsSessionsOpen: _sessions.Any(x => x.Tunnel != null));
         f.ShowDialog(this);
         UpdateTrayIcon();
         if (_settings.KeepSignedIn != keepBefore) await SetKeepSignedInAsync(_settings.KeepSignedIn);
+        if (_settings.RdpWindowsKeys != winKeysBefore) ApplyWindowsKeys();
 
         bool profileChanged = f.SelectedProfile.Length > 0 &&
                               !string.Equals(f.SelectedProfile, Profile, StringComparison.OrdinalIgnoreCase);
@@ -3541,12 +3561,33 @@ internal sealed class MainForm : Form
         _settings.Save();
 
         if (f.UpdateCheckRequested) { await CheckForUpdatesAsync(manual: true); return; }
+        if (f.ExportRequested) { ExportSettings(); return; }
+        if (f.ImportRequested) { await ImportSettingsAsync(); return; }
         if (f.SignInRequested) await SignInAsync();
         else if (profileChanged || f.RegionsChanged)
         {
             if (profileChanged) await CheckAuthAsync();
             await RefreshAsync();
         }
+    }
+
+    /// <summary>
+    /// View > Send Windows keys to Remote Desktop (or its Settings box) changed: pass it to the open Remote Desktop tabs
+    /// too. The control reads it when it connects, so an open session may only follow it after reconnecting.
+    /// </summary>
+    private void ApplyWindowsKeys()
+    {
+        bool on = _settings.RdpWindowsKeys;
+        int open = 0;
+        foreach (var s in _sessions.Where(x => x.Rdp != null))
+        {
+            open++;
+            try { s.Rdp.SetWindowsKeys(on); } catch (Exception ex) { Log.Write($"Windows keys for {s.Inst.Name}: {ex.Message}"); }
+        }
+        Log.Write($"Windows key combinations now go to {(on ? "the remote computer" : "this PC")} ({open} Remote Desktop tab(s) open)");
+        SetStatus((on ? "Windows key combinations (Win+R, Alt+Tab ...) now go to the Remote Desktop session you're in."
+                      : "Windows key combinations (Win+R, Alt+Tab ...) now stay on this PC.") +
+                  (open > 0 ? " Tabs already open may need Reconnect to follow it." : ""));
     }
 
     /// <summary>Switch light/dark everywhere: this window, its menus and an open Settings window.</summary>
@@ -4335,6 +4376,119 @@ internal sealed class MainForm : Form
     // ---------------------------------------------------------------- import from other tools
 
     /// <summary>"Import connections" submenu (a new copy each time, since menu items can only live in one menu).</summary>
+    /// <summary>File > Export settings and connections: choose what goes in, then where the .sbexport file goes.</summary>
+    private void ExportSettings()
+    {
+        var profiles = Backup.ReadAwsSections();
+        List<SavedSecret> secrets;
+        try { secrets = Backup.ReadSecrets(); }
+        catch (Exception ex) { Log.Write("Export: couldn't read the saved passwords: " + ex.Message); secrets = new List<SavedSecret>(); }
+        var tabs = CaptureTabs().Tabs;
+        foreach (var t in tabs.Tabs) t.ScrollbackFile = "";   // terminal output stays on this PC
+
+        using var f = new ExportForm(_saved.Count, profiles.Count(p => !p.IsSsoSession), tabs.Tabs.Count, secrets.Count);
+        if (f.ShowDialog(this) != DialogResult.OK) return;
+        using var dlg = new SaveFileDialog
+        {
+            Filter = Backup.FileFilter, Title = "Export settings and connections", DefaultExt = Backup.Extension.TrimStart('.'),
+            AddExtension = true, OverwritePrompt = true, FileName = $"Switchboard {DateTime.Now:yyyy-MM-dd}{Backup.Extension}",
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+        // the list's current column widths and order go in too
+        CaptureColumnWidths();
+        SaveColumnLayout();
+        var parts = new List<string>();
+        var contents = new BackupContents();
+        if (f.WithSettings) { contents.Settings = Backup.PortableCopy(_settings); parts.Add("settings"); }
+        if (f.WithConnections) { contents.Connections = _saved.ToList(); parts.Add($"{_saved.Count} saved connection(s)"); }
+        if (f.WithProfiles) { contents.AwsProfiles = profiles; parts.Add($"{profiles.Count(p => !p.IsSsoSession)} AWS profile(s)"); }
+        if (f.WithTabs) { contents.Tabs = tabs; parts.Add($"{tabs.Tabs.Count} tab(s)"); }
+        try
+        {
+            Cursor = Cursors.WaitCursor;
+            if (f.WithPasswords) { contents.PasswordsBlob = Backup.EncryptSecrets(secrets, f.Password); parts.Add($"{secrets.Count} saved password(s), encrypted"); }
+            Backup.Write(dlg.FileName, contents);
+        }
+        catch (Exception ex)
+        {
+            Log.Write("Export failed: " + ex);
+            MessageBox.Show(this, "Couldn't write the export file:\n\n" + ex.Message, "Export settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        finally { Cursor = Cursors.Default; }
+        Log.Write($"Exported {string.Join(", ", parts)} to {dlg.FileName}");
+        SetStatus($"Exported {string.Join(", ", parts)} to {dlg.FileName}");
+    }
+
+    /// <summary>File > Import settings and connections: read an .sbexport file, choose what to bring in, apply it.</summary>
+    private async Task ImportSettingsAsync()
+    {
+        using var dlg = new OpenFileDialog { Filter = Backup.FileFilter, Title = "Import settings and connections" };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        BackupContents file;
+        try { file = Backup.Read(dlg.FileName); }
+        catch (Exception ex)
+        {
+            Log.Write("Import: couldn't read " + dlg.FileName + ": " + ex.Message);
+            MessageBox.Show(this, "Couldn't read that file:\n\n" + (ex is InvalidDataException ? ex.Message : "It isn't a Switchboard export file, or it's damaged. " + ex.Message),
+                "Import settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        using var f = new ImportForm(file, Path.GetFileName(dlg.FileName));
+        if (f.ShowDialog(this) != DialogResult.OK) return;
+
+        var done = new List<string>();
+        try
+        {
+            if (f.WithConnections && file.Connections != null)
+            {
+                var (added, updated) = Backup.MergeConnections(_saved, file.Connections, f.ReplaceConnections);
+                ConnectionStore.Save(_saved);
+                done.Add(f.ReplaceConnections ? $"Saved connections replaced ({added})" : $"Saved connections: {added} added, {updated} updated");
+                ComposeList();
+                RebuildList();
+                _ = ProbeSavedAsync();
+            }
+            if (f.WithProfiles && file.AwsProfiles != null)
+            {
+                Backup.ApplyAwsSections(file.AwsProfiles);
+                done.Add($"AWS profiles added or updated: {file.AwsProfiles.Count(s => !s.IsSsoSession)}");
+                await LoadProfilesAsync();
+            }
+            if (f.Secrets != null) done.Add($"Saved passwords: {Backup.ApplySecrets(f.Secrets)}");
+            if (f.WithSettings && file.Settings != null)
+            {
+                var regionsBefore = string.Join(",", _settings.ScanRegions);
+                Backup.ApplySettings(file.Settings, _settings);
+                _settings.Save();
+                // look, fonts and the list's columns change now; other settings are read when they're next used
+                ApplyAppearance();
+                _columns = ValidColumns(_savedView ? _settings.SavedColumns : _settings.Columns, ViewColumnKeys);
+                RebuildColumns();
+                RebuildList();
+                done.Add("Settings");
+                if (string.Join(",", _settings.ScanRegions) != regionsBefore && _aws.Count > 0) await RefreshAsync();
+            }
+            if (f.WithTabs && file.Tabs != null)
+            {
+                foreach (var t in file.Tabs.Tabs) t.ScrollbackFile = "";
+                done.Add($"Tabs opened: {file.Tabs.Tabs.Count}");
+                await OpenTabsAsync(file.Tabs);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Write("Import failed: " + ex);
+            MessageBox.Show(this, (done.Count > 0 ? "Imported so far:\n" + string.Join("\n", done) + "\n\nThen it stopped: " : "Import failed: ") + ex.Message,
+                "Import settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        Log.Write($"Imported from {dlg.FileName}: {string.Join("; ", done)}");
+        MessageBox.Show(this, "Imported from " + Path.GetFileName(dlg.FileName) + ":\n\n" + string.Join("\n", done.Select(d => "- " + d)),
+            "Import settings", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
     private ToolStripMenuItem ImportMenu()
     {
         var menu = new ToolStripMenuItem("&Import connections");
