@@ -306,6 +306,8 @@ internal sealed class MainForm : Form
         TaskbarIcon.Apply(this);   // icon sizes follow the display scaling
     }
 
+    private float _listFontApplied = 10F;   // the list font size setting last applied (the list starts at 10 pt)
+
     private void ApplyTheme()
     {
         Theme.Configure(_settings);
@@ -314,8 +316,14 @@ internal sealed class MainForm : Form
         // would otherwise give the list the app font again.
         float listSize = _settings.ListFontSize is >= 8f and <= 18f ? _settings.ListFontSize : 10;
         string listFamily = string.IsNullOrWhiteSpace(_settings.ListFont) ? Theme.UiFont : _settings.ListFont.Trim();
-        if (_list.Font.Size != listSize || !_list.Font.FontFamily.Name.Equals(listFamily, StringComparison.OrdinalIgnoreCase))
-            _list.Font = Theme.CreateFont(listFamily, listSize);
+        // Only when the setting changed. Windows rescales the list's font when the display scaling changes, so its
+        // size isn't the setting's; keep that scaling (current size / size last applied) in the new font.
+        if (listSize != _listFontApplied || !_list.Font.FontFamily.Name.Equals(listFamily, StringComparison.OrdinalIgnoreCase))
+        {
+            float scale = _list.Font.Size / _listFontApplied;
+            _list.Font = Theme.CreateFont(listFamily, listSize * scale);
+            _listFontApplied = listSize;
+        }
         _hint.ForeColor = Theme.Current.Muted;
         RenderActionIcons();
         foreach (var s in _sessions) s.Term?.ApplyTheme();

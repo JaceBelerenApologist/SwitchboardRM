@@ -197,11 +197,20 @@ internal static class Theme
         string family = original.FontFamily.Name;
         // only the app's own text font; icon fonts (Segoe MDL2 / Fluent Icons) and monospace fonts stay as they are
         if (!family.StartsWith("Segoe UI", StringComparison.OrdinalIgnoreCase)) return current;
-        if (UiFont == DefaultUiFont) return original;
+        string wantFamily = family;
         var style = original.Style;
-        if (family.Contains("Semibold", StringComparison.OrdinalIgnoreCase) || family.Contains("Bold", StringComparison.OrdinalIgnoreCase))
-            style |= FontStyle.Bold; // other families have no separate "Semibold": use bold
-        return CreateFont(UiFont, original.Size, style, original.Unit);
+        if (UiFont != DefaultUiFont)
+        {
+            wantFamily = UiFont;
+            if (family.Contains("Semibold", StringComparison.OrdinalIgnoreCase) || family.Contains("Bold", StringComparison.OrdinalIgnoreCase))
+                style |= FontStyle.Bold; // other families have no separate "Semibold": use bold
+        }
+        // Already right: keep it (an inherited font stays inherited). The size always comes from the current font,
+        // never the original: Windows rescales fonts when the window's display scaling changes (another screen, or
+        // monitors coming and going around sleep), and going back to the original size shrank or grew the text.
+        if (current.FontFamily.Name.Equals(wantFamily, StringComparison.OrdinalIgnoreCase) &&
+            (current.Style == style || IsFauxBold(current))) return current;
+        return CreateFont(wantFamily, current.Size, style, current.Unit);
     }
 
     /// <summary>

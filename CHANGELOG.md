@@ -3,6 +3,14 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.27.1 (2026-12-04)
+
+- Fixed: after the laptop slept (or screens were connected or disconnected), the text in the tab strips and the
+  server list could come back several sizes too small or too large, until Switchboard was restarted. Windows rescales
+  the window's text when the display scaling changes, but re-applying the theme (which happens when a Remote Desktop
+  tab shows its reconnecting notice after waking) put every font back to the size it had at start-up. Fonts now keep
+  their current scaling when the theme or the app font is applied.
+
 ## 3.27.0 (2026-12-03)
 
 - Export and import settings: File > Export settings and connections, and File > Import settings and connections
