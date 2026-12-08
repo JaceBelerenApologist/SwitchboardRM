@@ -432,6 +432,83 @@ internal static class Aws
         return ex is AmazonServiceException s && !string.IsNullOrEmpty(s.ErrorCode) ? $"{s.ErrorCode}: {s.Message}" : ex.Message;
     }
 
+    /// <summary>
+    /// An error as a short summary for the user: what went wrong, in plain words, without AWS's codes, request IDs or
+    /// encoded blobs. The full original goes to the log every time, so nothing is lost for troubleshooting. Use this
+    /// wherever an AWS error is shown; Describe stays for log lines.
+    /// </summary>
+    public static string Friendly(Exception ex)
+    {
+        if (ex is AggregateException { InnerException: not null } ag) ex = ag.InnerException;
+        Log.Write("Error shown to the user: " + (ex is AmazonServiceException ? Describe(ex) : ex.GetType().Name + ": " + ex.Message));
+        string code = ex is AmazonServiceException s ? s.ErrorCode ?? "" : "";
+        return Summary(code, ex.Message, ex);
+    }
+
+    /// <summary>The same for an error that arrives as text (e.g. the Session Manager plugin's output).</summary>
+    public static string FriendlyText(string text)
+    {
+        text ??= "";
+        Log.Write("Error shown to the user: " + text.Trim());
+        // the AWS CLI / plugin form: "An error occurred (TargetNotConnected) when calling the StartSession operation: ..."
+        var m = System.Text.RegularExpressions.Regex.Match(text, @"\(([A-Za-z.]+)\) when calling the \w+ operation:\s*(.*)",
+            System.Text.RegularExpressions.RegexOptions.Singleline);
+        return m.Success ? Summary(m.Groups[1].Value, m.Groups[2].Value, null) : Summary("", text, null);
+    }
+
+    internal static string Summary(string code, string message, Exception ex)
+    {
+        message ??= "";
+        string lower = (code + " " + message).ToLowerInvariant();
+        string known = code switch
+        {
+            "IncorrectInstanceState" => "The server isn't running (or is still starting or stopping).",
+            "IncorrectState" => "It's in the middle of a change. Try again in a moment.",
+            "TargetNotConnected" or "InvalidInstanceId" => "The server's SSM agent isn't connected, so Systems Manager can't reach it.",
+            "InvalidInstanceID.NotFound" or "InvalidInstanceID.Malformed" => "AWS can't find that server (it may have been terminated).",
+            "InvalidVolume.NotFound" => "AWS can't find that disk (it may have been deleted).",
+            "InvalidSnapshot.NotFound" => "AWS can't find that snapshot (it may have been deleted).",
+            "InvalidAMIID.NotFound" or "InvalidAMIID.Unavailable" => "AWS can't find that image (it may have been deregistered).",
+            "VolumeInUse" => "That disk is in use.",
+            "DependencyViolation" => "Something else still depends on it.",
+            "OperationNotPermitted" => "AWS doesn't allow this right now (is termination or stop protection on?).",
+            "InsufficientInstanceCapacity" => "AWS has no spare capacity for that instance type in this zone right now. Try another type, or later.",
+            "UnauthorizedOperation" or "AccessDenied" or "AccessDeniedException" =>
+                System.Text.RegularExpressions.Regex.Match(message, @"perform:\s*([\w-]+:[\w*]+)") is { Success: true } perm
+                    ? $"Your AWS role isn't allowed to do this ({perm.Groups[1].Value})."
+                    : "Your AWS role isn't allowed to do this.",
+            "ExpiredToken" or "ExpiredTokenException" or "RequestExpired" or "InvalidClientTokenId" or "UnrecognizedClientException"
+                or "AuthFailure" or "InvalidToken" => "Your AWS sign-in has expired. Sign in again.",
+            "RequestLimitExceeded" or "Throttling" or "ThrottlingException" or "TooManyRequestsException" =>
+                "AWS is busy. Try again in a moment.",
+            _ => null,
+        };
+        if (known != null) return known;
+        if (ex is HttpRequestException || ex?.InnerException is HttpRequestException || ex is System.Net.Sockets.SocketException ||
+            ex is TaskCanceledException || lower.Contains("no such host") || lower.Contains("unable to connect"))
+            return "Couldn't reach AWS. Check the network connection.";
+        if (lower.Contains("expired") && lower.Contains("token") || lower.Contains("unable to locate credentials") ||
+            lower.Contains("has no credentials"))
+            return "Your AWS sign-in has expired. Sign in again.";
+        return Tidy(message);
+    }
+
+    /// <summary>AWS's own message, cut down: first sentence, no encoded blobs or request IDs, not too long.</summary>
+    private static string Tidy(string message)
+    {
+        string t = message.Replace("\r", " ").Replace("\n", " ").Trim();
+        int blob = t.IndexOf("Encoded authorization failure message", StringComparison.OrdinalIgnoreCase);
+        if (blob >= 0) t = t[..blob].Trim();
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"\s*\(?(Service|Status Code|Error Code|Request ID|RequestId)\s*:.*$", "",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+        int stop = t.IndexOf(". ", StringComparison.Ordinal);
+        if (stop > 20) t = t[..(stop + 1)];
+        if (t.Length > 180) t = t[..177].TrimEnd() + "...";
+        if (t.Length == 0) return "Something went wrong (details in the log).";
+        if (!t.EndsWith('.') && !t.EndsWith('?') && !t.EndsWith('!') && !t.EndsWith("...")) t += ".";
+        return char.ToUpperInvariant(t[0]) + t[1..];
+    }
+
     private static string Name(string profile) => string.IsNullOrWhiteSpace(profile) ? "default" : profile.Trim();
 }
 
@@ -483,7 +560,7 @@ internal static class InventoryService
         catch (Exception ex)
         {
             Log.Write($"Load failed in {region}: {ex}");
-            return (new List<Instance>(), $"{region}: {Short(Aws.Describe(ex))}");
+            return (new List<Instance>(), $"{region}: {Aws.Summary(ex is AmazonServiceException s ? s.ErrorCode ?? "" : "", ex.Message, ex)}");
         }
     }
 
@@ -548,12 +625,6 @@ internal static class InventoryService
             token = r.NextToken;
         } while (!string.IsNullOrEmpty(token));
         return map;
-    }
-
-    private static string Short(string s)
-    {
-        s = (s ?? "").Trim().Replace("\r", " ").Replace("\n", " ");
-        return s.Length > 220 ? s[..220] + "..." : s;
     }
 }
 
@@ -676,7 +747,7 @@ internal sealed class Tunnel : IDisposable
         catch (Exception ex)
         {
             t.Dispose();
-            throw new TunnelException(Aws.Describe(ex));
+            throw new TunnelException(Aws.Friendly(ex));
         }
         t._sessionId = session.SessionId;
         t.Append($"Session {session.SessionId} started");
@@ -732,7 +803,7 @@ internal sealed class Tunnel : IDisposable
 
         string text = t.Captured();
         t.Dispose();
-        throw new TunnelException(string.IsNullOrWhiteSpace(text) ? "The tunnel did not start in time." : text);
+        throw new TunnelException(string.IsNullOrWhiteSpace(text) ? "The tunnel didn't start in time." : Aws.FriendlyText(text));
     }
 
     /// <summary>session-manager-plugin.exe on PATH, or in its default install folder.</summary>

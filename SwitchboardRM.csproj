@@ -11,7 +11,7 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <!-- Version: bump this for each release (PATCH = fixes, MINOR = features, MAJOR = breaking changes)
          and add a section to CHANGELOG.md. Shown on Settings > About and in the .exe's Properties > Details. -->
-    <Version>3.27.2</Version>
+    <Version>3.28.0</Version>
     <Product>Switchboard Remote Manager</Product>
     <Copyright>© 2026 Nick Morrissey</Copyright>
     <Description>Switchboard Remote Manager</Description>
@@ -102,6 +102,8 @@
     <PackageReference Include="AWSSDK.Pricing" Version="4.*" />
     <!-- KMS: listing customer-managed keys for encrypting new volumes -->
     <PackageReference Include="AWSSDK.KeyManagementService" Version="4.*" />
+    <!-- EC2 Serial Console: sending the one-off SSH key (SendSerialConsoleSSHPublicKey) -->
+    <PackageReference Include="AWSSDK.EC2InstanceConnect" Version="4.*" />
     <!-- Only used by profiles that sign in with IAM Identity Center (SSO). -->
     <PackageReference Include="AWSSDK.SSO" Version="4.*" />
     <PackageReference Include="AWSSDK.SSOOIDC" Version="4.*" />

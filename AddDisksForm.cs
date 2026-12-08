@@ -308,7 +308,7 @@ internal sealed class AddDisksForm : Form
                 : "Your role can't list KMS keys, so only AWS managed is listed: paste a key ARN, key ID or alias (alias/...) to use another key.";
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { _status.Text = "Couldn't load everything: " + Aws.Describe(ex); }
+        catch (Exception ex) { _status.Text = "Couldn't load everything: " + Aws.Friendly(ex); }
         Recalc();
     }
 
@@ -323,7 +323,7 @@ internal sealed class AddDisksForm : Form
             foreach (var i in await VolumeAdmin.InstancesInZoneAsync(_profile, _region, zone, _cts.Token)) _attachTo.Items.Add(i);
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { _status.Text = "Couldn't list the servers in that zone: " + Aws.Describe(ex); }
+        catch (Exception ex) { _status.Text = "Couldn't list the servers in that zone: " + Aws.Friendly(ex); }
         Recalc();
     }
 
@@ -383,7 +383,7 @@ internal sealed class AddDisksForm : Form
             catch (Exception ex)
             {
                 failed++;
-                SetRow(row, (row.VolumeId != null ? $"{row.VolumeId} created, but: " : "") + Aws.Describe(ex), true);
+                SetRow(row, (row.VolumeId != null ? $"{row.VolumeId} created, but: " : "") + Aws.Friendly(ex), true);
                 Log.Write($"Add disks: {name}: {ex}");
             }
         }

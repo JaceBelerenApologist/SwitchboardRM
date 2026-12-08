@@ -362,7 +362,7 @@ internal sealed class NewServerForm : Form
             _instanceProfile.Items.Clear();
             _instanceProfile.Items.Add("(none)");
             _instanceProfile.SelectedIndex = 0;
-            _profileWarning.Text = "Couldn't list instance profiles (" + Aws.Describe(ex) + "). Without one, Switchboard can't connect to the server.";
+            _profileWarning.Text = "Couldn't list instance profiles (" + Aws.Friendly(ex) + "). Without one, Switchboard can't connect to the server.";
         }
         UpdateProfileWarning();
     }
@@ -429,7 +429,7 @@ internal sealed class NewServerForm : Form
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (version == _loadVersion) Busy(false, "Couldn't load from AWS: " + Aws.Describe(ex), accent: true);
+            if (version == _loadVersion) Busy(false, "Couldn't load from AWS: " + Aws.Friendly(ex), accent: true);
         }
     }
 
@@ -451,7 +451,7 @@ internal sealed class NewServerForm : Form
             _typeNote.Text = "Loading instance types ...";
             try { types = await ServerLaunch.InstanceTypesAsync(_profile, SelectedRegion, image.Architecture, _cts.Token); }
             catch (OperationCanceledException) { return; }
-            catch (Exception ex) { _typeNote.Text = "Couldn't list instance types: " + Aws.Describe(ex); return; }
+            catch (Exception ex) { _typeNote.Text = "Couldn't list instance types: " + Aws.Friendly(ex); return; }
             _typeCache[key] = types;
         }
         if (_image.SelectedItem != image) return;
@@ -496,7 +496,7 @@ internal sealed class NewServerForm : Form
         catch (Exception ex)
         {
             _instancePrices = _diskPrices = null;
-            _priceProblem = Aws.Describe(ex);
+            _priceProblem = Aws.Friendly(ex);
             _pricesFor = wanted;
             Log.Write("New server: prices unavailable: " + _priceProblem);
         }
@@ -602,7 +602,7 @@ internal sealed class NewServerForm : Form
         Busy(true, $"Reading the addresses in use in {subnet.Name} ...");
         List<string> used;
         try { used = await ServerLaunch.UsedAddressesAsync(_profile, SelectedRegion, subnet.Id, _cts.Token); }
-        catch (Exception ex) { Busy(false, "Couldn't read the addresses: " + Aws.Describe(ex), accent: true); return; }
+        catch (Exception ex) { Busy(false, "Couldn't read the addresses: " + Aws.Friendly(ex), accent: true); return; }
         Busy(false, "");
         using var f = new Form
         {
@@ -724,7 +724,7 @@ internal sealed class NewServerForm : Form
                 if (problem != null) { Busy(false, ""); return $"Network interface {a.Index + 1}: {problem}"; }
             }
         }
-        catch (Exception ex) { Busy(false, ""); return "Couldn't check the addresses with AWS: " + Aws.Describe(ex); }
+        catch (Exception ex) { Busy(false, ""); return "Couldn't check the addresses with AWS: " + Aws.Friendly(ex); }
         Busy(false, "");
         return null;
     }
@@ -871,7 +871,7 @@ internal sealed class NewServerForm : Form
         catch (Exception ex)
         {
             Log.Write("New server: launch failed: " + ex.Message);
-            Busy(false, "AWS didn't launch the server: " + Aws.Describe(ex), accent: true);
+            Busy(false, "AWS didn't launch the server: " + Aws.Friendly(ex), accent: true);
             _back.Enabled = true;
         }
     }

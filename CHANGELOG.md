@@ -3,6 +3,37 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.28.0 (2026-12-08)
+
+- Serial console: right-click an EC2 server (or Server menu) > Serial console opens the server's serial port in a
+  terminal tab, the same connection as the AWS web console's EC2 Serial Console. It goes through AWS rather than
+  Session Manager, so it works when the server's network, SSM agent, Remote Desktop or SSH are broken. Windows servers
+  answer with SAC (the SAC> prompt): the tab starts with a reminder of the SAC commands (cmd, ch -si 1, Esc Tab to
+  switch channels, Esc Tab 0 back to SAC). Every key, including Esc and ~, goes to the server. Serial console tabs
+  have a red COM badge, so they can't be mistaken for the same server's Remote Desktop or SSH tab (orange AWS).
+  - Each connection uses a new key: its public half is sent to AWS, which accepts it for 60 seconds, and its private
+    half is written to a file only you can read and deleted within 30 seconds.
+  - Needs a Nitro-based instance type, outbound port 22 to AWS, and on Linux a user with a password. If serial console
+    access is off for the account in that region, Switchboard says so and offers to turn it on (it asks first: it's an
+    account-wide setting).
+  - AWS allows one serial console session per server, so serial tabs aren't reopened at start-up. Enter reconnects an
+    ended one, with a new key.
+- The server list refreshes itself: every 5 minutes by default (Settings > AWS profile > Server list: off, or every 2
+  minutes to every hour), so servers started, stopped or added elsewhere show up without pressing F5. It's quiet: your
+  selection and scroll position stay, nothing pops up, and if a region can't be reached the list stays as it was until
+  the next try. It waits while you're signed out, Windows is locked or asleep, or Switchboard is minimized or in the
+  tray.
+- Shorter, clearer error messages across the app. Errors from AWS were shown as AWS sent them (error codes, request
+  IDs, long encoded blobs); now each is a one-line summary, such as "The server isn't running", "The server's SSM agent
+  isn't connected", "Your AWS role isn't allowed to do this (ec2:GetConsoleScreenshot)" or "Your AWS sign-in has
+  expired. Sign in again." The full error still goes to the log.
+- Actions a server can't do in its current state are no longer offered:
+  - Server window: Screen and log needs a running server; Run command, patches and "extend the partition" need its SSM
+    agent connected. Otherwise the buttons are greyed out and the page says why (for example "web01 is stopped. Start
+    it to use this."), instead of trying and showing AWS's error.
+  - Main window: Port forwarding and Connect as are greyed out for a server whose agent isn't connected. Start, and
+    connecting to a stopped server (start, then connect), still work, and so does the serial console on a running server.
+
 ## 3.27.2 (2026-12-08)
 
 - Fixed: after a night of sleep with screens being disconnected and reconnected, the toolbar's text (and the menu

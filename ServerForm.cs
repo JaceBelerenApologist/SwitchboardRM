@@ -93,6 +93,10 @@ internal sealed class ServerForm : Form
     private readonly TextBox _apps = Readout(PageWidth, 180);
     private List<string> _appList;
     private bool _patchesLoaded;
+    // what needs a running server, or a connected SSM agent: greyed out, with a note saying why, when it isn't
+    private enum Need { Running, Agent }
+    private readonly List<(Control Control, Need Need)> _gated = new();
+    private readonly List<(Label Note, Need Need)> _needNotes = new();
 
     /// <summary>True once something was changed (name, tags ...), so the server list should refresh.</summary>
     public bool Changed { get; private set; }
@@ -220,7 +224,7 @@ internal sealed class ServerForm : Form
 
     private void ShowPageNow(int index)
     {
-        if (!_built.TryGetValue(index, out var page)) _built[index] = page = _pages[index].Build();
+        if (!_built.TryGetValue(index, out var page)) { _built[index] = page = _pages[index].Build(); ApplyAvailability(); }
         _current = index;
         _host.SuspendLayout();
         _host.Controls.Clear();
@@ -255,7 +259,9 @@ internal sealed class ServerForm : Form
         _shotTimer.Tick += async (_, _) => await ScreenshotAsync(quiet: true);
         var log = new Button { Text = "Get the system log", AutoSize = true, MinimumSize = new Size(140, 30), Margin = new Padding(0, 6, 0, 0) };
         log.Click += async (_, _) => await SystemLogAsync();
+        Gate(Need.Running, shot, log, _autoShot);
         return Page(
+            NeedNote(Need.Running),
             Heading("Console screenshot", first: true),
             Note("What the server's screen shows right now: stuck at boot, a blue screen, installing updates ... AWS captures it " +
                  "even when Remote Desktop and Session Manager can't reach the server."),
@@ -320,6 +326,7 @@ internal sealed class ServerForm : Form
         attach.Click += async (_, _) => await AttachUnattachedAsync();
         var detach = new Button { Text = "Detach the selected disk ...", AutoSize = true, MinimumSize = new Size(190, 30), Margin = new Padding(0, 8, 0, 0) };
         detach.Click += async (_, _) => await DetachDiskAsync();
+        Gate(Need.Agent, _extend);
         return Page(
             Heading("Disks", first: true), _disks, detach,
             Heading("Grow the selected disk"),
@@ -388,7 +395,9 @@ internal sealed class ServerForm : Form
     {
         var run = new Button { Text = "Run ...", Tag = "primary", AutoSize = true, MinimumSize = new Size(110, 32), Margin = new Padding(0, 10, 0, 0) };
         run.Click += async (_, _) => await RunCommandAsync();
+        Gate(Need.Agent, run);
         return Page(
+            NeedNote(Need.Agent),
             Heading("Recent commands", first: true), _recent,
             Heading("Script"), _scriptKind, _script,
             Heading("Also run on"), _alsoOn,
@@ -407,7 +416,9 @@ internal sealed class ServerForm : Form
         install.Click += async (_, _) => await PatchAsync(install: true);
         var loadApps = new Button { Text = "Load installed applications", AutoSize = true, MinimumSize = new Size(190, 30), Margin = new Padding(0, 0, 12, 0) };
         loadApps.Click += async (_, _) => await LoadAppsAsync();
+        Gate(Need.Agent, scan, install, _rebootIfNeeded);
         return Page(
+            NeedNote(Need.Agent),
             Heading("Systems Manager agent and patches", first: true), _patchInfo,
             Row(refresh, scan, install, _rebootIfNeeded),
             Note("Uses AWS's patch baseline for the server (AWS-RunPatchBaseline). Scanning only reports; installing changes the server."),
@@ -441,11 +452,12 @@ internal sealed class ServerForm : Form
             FillDisks();
             UpdateTypeDiff();
             FillInterfaces();
+            ApplyAvailability();
             if (_current == 4) await LoadTypesAsync();
             Status("");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Couldn't read the server: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Couldn't read the server: " + Aws.Friendly(ex), accent: true); }
     }
 
     private static string OverviewText(ServerDetails d)
@@ -502,6 +514,7 @@ internal sealed class ServerForm : Form
     private async Task ScreenshotAsync(bool quiet = false)
     {
         if (_shotBusy) return;   // the previous one is still on its way
+        if (!Met(Need.Running)) return;   // nothing to show: the page says why
         _shotBusy = true;
         if (!quiet) Status("Asking AWS for a screenshot ...");
         try
@@ -526,14 +539,15 @@ internal sealed class ServerForm : Form
         catch (ObjectDisposedException) { }   // the window closed while it was on its way
         catch (Exception ex)
         {
-            if (quiet) _shotInfo.Text = $"No screenshot at {DateTime.Now:HH:mm:ss}: {Aws.Describe(ex)}";
-            else Status("No screenshot: " + Aws.Describe(ex), accent: true);
+            if (quiet) _shotInfo.Text = $"No screenshot at {DateTime.Now:HH:mm:ss}: {Aws.Friendly(ex)}";
+            else Status("No screenshot: " + Aws.Friendly(ex), accent: true);
         }
         finally { _shotBusy = false; }
     }
 
     private async Task SystemLogAsync()
     {
+        if (!Met(Need.Running)) return;
         Status("Asking AWS for the system log ...");
         try
         {
@@ -544,7 +558,7 @@ internal sealed class ServerForm : Form
             Status($"System log read at {DateTime.Now:HH:mm:ss}.");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("No system log: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("No system log: " + Aws.Friendly(ex), accent: true); }
     }
 
     private async Task SaveTagsAsync()
@@ -574,7 +588,7 @@ internal sealed class ServerForm : Form
             Status("Name and tags saved.");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Not saved: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Not saved: " + Aws.Friendly(ex), accent: true); }
     }
 
     private async Task SaveProtectionAsync()
@@ -594,7 +608,7 @@ internal sealed class ServerForm : Form
             Status("Saved.");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Not saved: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Not saved: " + Aws.Friendly(ex), accent: true); }
     }
 
     // ------------------------------------------------------------------ instance type
@@ -625,7 +639,7 @@ internal sealed class ServerForm : Form
             Status(prices == null ? "Prices aren't available (the AWS Pricing API needs pricing:GetProducts)." : "");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Couldn't list instance types: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Couldn't list instance types: " + Aws.Friendly(ex), accent: true); }
     }
 
     private TypeChoice TypeByName(string name) => _types?.FirstOrDefault(t => t.Name == name);
@@ -674,7 +688,7 @@ internal sealed class ServerForm : Form
         catch (Exception ex)
         {
             await LoadDetailsAsync();
-            Status($"The type change didn't finish: {Aws.Describe(ex)}. The server is now {_details?.State}.", accent: true);
+            Status($"The type change didn't finish: {Aws.Friendly(ex)}. The server is now {_details?.State}.", accent: true);
         }
         finally { _busy = false; UseWaitCursor = false; }
     }
@@ -721,10 +735,10 @@ internal sealed class ServerForm : Form
         int size = (int)_growTo.Value;
         string type = _growType.SelectedIndex > 0 ? _growType.SelectedItem as string : "";
         bool extend = _extend.Checked;
-        bool canExtend = _details.State == "running";
+        bool canExtend = Met(Need.Agent);
         string question = $"Grow {d.Device} ({d.VolumeId}) from {d.SizeGb} GiB to {size} GiB" + (type.Length > 0 ? $" and change it to {type}" : "") + "?" +
                           (extend && canExtend ? "\n\nThen its partition and file system are extended inside the operating system." :
-                           extend ? "\n\nThe server isn't running, so extend the partition once it is." : "") +
+                           extend ? "\n\nSystems Manager can't reach the server right now, so extend the partition yourself later." : "") +
                           "\n\nDisks can't be made smaller again.";
         if (MessageBox.Show(this, question, "Grow disk", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
 
@@ -745,7 +759,7 @@ internal sealed class ServerForm : Form
                 }
                 catch (Exception ex)
                 {
-                    Output($"{d.Device} is now {size} GiB in AWS, but the partition wasn't extended: {Aws.Describe(ex)}\n" +
+                    Output($"{d.Device} is now {size} GiB in AWS, but the partition wasn't extended: {Aws.Friendly(ex)}\n" +
                            "Extend it in Disk Management (Windows) or with growpart and xfs_growfs / resize2fs (Linux).");
                 }
             }
@@ -753,7 +767,7 @@ internal sealed class ServerForm : Form
             Status("Done.");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("The disk wasn't grown: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("The disk wasn't grown: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; UseWaitCursor = false; }
     }
 
@@ -788,7 +802,7 @@ internal sealed class ServerForm : Form
             _unattached.EndUpdate();
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Couldn't list the unattached disks: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Couldn't list the unattached disks: " + Aws.Friendly(ex), accent: true); }
     }
 
     private async Task AttachUnattachedAsync()
@@ -810,7 +824,7 @@ internal sealed class ServerForm : Form
             Status("Done.");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("The disk wasn't attached: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("The disk wasn't attached: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; UseWaitCursor = false; }
     }
 
@@ -832,7 +846,7 @@ internal sealed class ServerForm : Form
             Status("Done.");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("The disk wasn't detached: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("The disk wasn't detached: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; }
     }
 
@@ -889,7 +903,7 @@ internal sealed class ServerForm : Form
             Status("");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Couldn't load the network details: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Couldn't load the network details: " + Aws.Friendly(ex), accent: true); }
     }
 
     private void SelectCurrentProfile()
@@ -918,7 +932,7 @@ internal sealed class ServerForm : Form
             Status("Saved.");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Not saved: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Not saved: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; }
     }
 
@@ -943,7 +957,7 @@ internal sealed class ServerForm : Form
             Status($"{added} added." + (_details?.IsWindows == true ? " Add it in Windows' network adapter settings too." : ""));
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Not added: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Not added: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; }
     }
 
@@ -961,7 +975,7 @@ internal sealed class ServerForm : Form
             Status($"{ip} removed.");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Not removed: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Not removed: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; }
     }
 
@@ -984,7 +998,7 @@ internal sealed class ServerForm : Form
             Status(wanted.Length == 0 ? "Instance profile removed." : $"Instance profile set to {wanted}; it takes effect on the server within a few minutes.");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Not changed: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Not changed: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; }
     }
 
@@ -1015,7 +1029,7 @@ internal sealed class ServerForm : Form
             Status("");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Couldn't load images and snapshots: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Couldn't load images and snapshots: " + Aws.Friendly(ex), accent: true); }
     }
 
     private async Task CreateImageAsync()
@@ -1039,7 +1053,7 @@ internal sealed class ServerForm : Form
             await LoadBackupsAsync();
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("The image wasn't started: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("The image wasn't started: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; }
     }
 
@@ -1058,7 +1072,7 @@ internal sealed class ServerForm : Form
             await LoadBackupsAsync();
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("The snapshots weren't started: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("The snapshots weren't started: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; }
     }
 
@@ -1076,7 +1090,7 @@ internal sealed class ServerForm : Form
         {
             string volumeId = await ServerAdmin.DiskFromSnapshotAsync(_profile, _region, _details, snap, new Progress<string>(m => Status(m)), _cts.Token);
             _backupOutput.Text = $"{volumeId} (a copy of {snap.Id}) attached.";
-            if (_details.IsWindows && _details.State == "running")
+            if (_details.IsWindows && Met(Need.Agent))
             {
                 Status("Bringing the copy online in Windows ...");
                 try
@@ -1084,14 +1098,14 @@ internal sealed class ServerForm : Form
                     string result = await ServerAdmin.RunScriptAsync(_profile, _region, _instanceId, true, ServerAdmin.BringOnlineScript(volumeId), _cts.Token);
                     _backupOutput.Text = $"{volumeId} (a copy of {snap.Id}) attached.\r\n{result}";
                 }
-                catch (Exception ex) { _backupOutput.Text = $"{volumeId} attached, but not brought online: {Aws.Describe(ex)}. Bring it online in Disk Management."; }
+                catch (Exception ex) { _backupOutput.Text = $"{volumeId} attached, but not brought online: {Aws.Friendly(ex)}. Bring it online in Disk Management."; }
             }
             Changed = true;
             await LoadDetailsAsync();
             Status("Done. When you've finished with the copy, detach it on the Disks page (and delete it in the AWS console).");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("The copy wasn't attached: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("The copy wasn't attached: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; UseWaitCursor = false; }
     }
 
@@ -1111,7 +1125,7 @@ internal sealed class ServerForm : Form
 
     private async Task RunCommandAsync()
     {
-        if (_busy || _details == null) return;
+        if (_busy || !Met(Need.Agent)) return;
         string script = _script.Text.Trim();
         if (script.Length == 0) { Status("Type a command or script to run.", accent: true); return; }
         var targets = new List<CommandTarget> { new(_details.Id, _details.Name, _details.IsWindows) };
@@ -1146,7 +1160,7 @@ internal sealed class ServerForm : Form
             FillRunTargets();
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Not run: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Not run: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; UseWaitCursor = false; }
     }
 
@@ -1190,12 +1204,12 @@ internal sealed class ServerForm : Form
             Status("");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Couldn't read the patch state: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Couldn't read the patch state: " + Aws.Friendly(ex), accent: true); }
     }
 
     private async Task PatchAsync(bool install)
     {
-        if (_busy || _details == null) return;
+        if (_busy || !Met(Need.Agent)) return;
         bool reboot = install && _rebootIfNeeded.Checked;
         if (install && MessageBox.Show(this, $"Install the missing patches on {_details.Name} now, using its patch baseline?" +
                 (reboot ? "\n\nThe server reboots if the patches need it: anyone connected is disconnected." :
@@ -1211,7 +1225,7 @@ internal sealed class ServerForm : Form
             Status(install ? "Patch installation finished." : "Scan finished.");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status((install ? "Installing patches" : "The scan") + " didn't finish: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status((install ? "Installing patches" : "The scan") + " didn't finish: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; UseWaitCursor = false; }
     }
 
@@ -1225,7 +1239,7 @@ internal sealed class ServerForm : Form
             Status(_appList.Count == 0 ? "No inventory for this server (Systems Manager inventory isn't collecting it)." : $"{_appList.Count} applications.");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Couldn't read the applications: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Couldn't read the applications: " + Aws.Friendly(ex), accent: true); }
     }
 
     private void ShowApps()
@@ -1237,6 +1251,70 @@ internal sealed class ServerForm : Form
     }
 
     // ------------------------------------------------------------------ helpers
+
+    // ------------------------------------------------------------------ what's possible in the server's state
+
+    /// <summary>These controls only work when the need is met; ApplyAvailability greys them out otherwise.</summary>
+    private void Gate(Need need, params Control[] controls)
+    {
+        foreach (var c in controls) _gated.Add((c, need));
+    }
+
+    /// <summary>A line at the top of a page saying why its actions are greyed out (hidden when they aren't).</summary>
+    private Label NeedNote(Need need)
+    {
+        var note = new Label
+        {
+            AutoSize = true, UseMnemonic = false, Tag = "accent", Visible = false,
+            MaximumSize = new Size(PageWidth, 0), Margin = new Padding(0, 0, 0, 10),
+        };
+        _needNotes.Add((note, need));
+        return note;
+    }
+
+    /// <summary>
+    /// Running: the server is running. Agent: running, and its SSM agent connected (unknown counts as connected, so a
+    /// missing permission to check doesn't block anything). Not met until the details have loaded.
+    /// </summary>
+    private bool Met(Need need) => _details != null && _details.IsRunning &&
+                                   (need == Need.Running || _details.AgentOnline != false);
+
+    private string NeedText(Need need)
+    {
+        if (_details == null) return "";
+        string name = _details.Name.Length > 0 ? _details.Name : _details.Id;
+        string state = _details.State switch
+        {
+            "stopped" => $"{name} is stopped. Start it to use this.",
+            "pending" => $"{name} is still starting.",
+            "stopping" or "shutting-down" => $"{name} is shutting down.",
+            _ => "",
+        };
+        if (state.Length > 0) return state;
+        return need == Need.Agent
+            ? $"{name}'s SSM agent isn't connected, so Systems Manager can't reach it. Screen and log, and the serial console, still work."
+            : "";
+    }
+
+    /// <summary>Grey out what the server's current state doesn't allow, and say why at the top of the page.</summary>
+    private void ApplyAvailability()
+    {
+        foreach (var (control, need) in _gated)
+        {
+            bool ok = Met(need), was = control.Enabled;
+            control.Enabled = ok;
+            // "then extend inside the OS": off while it can't happen, back to its default (on) when it can again
+            if (control == _extend && ok != was) _extend.Checked = ok;
+        }
+        foreach (var (note, need) in _needNotes)
+        {
+            string text = Met(need) ? "" : NeedText(need);
+            note.Text = text;
+            note.Visible = text.Length > 0;
+            note.ForeColor = Theme.Current.AccentFore;
+        }
+        UpdateShotTimer();
+    }
 
     private void Status(string text, bool accent = false)
     {

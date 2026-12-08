@@ -174,6 +174,7 @@ Runs on `windows-latest`.
 | `SingleInstance.cs` | One copy per Windows session (setting `SingleInstance`, default on): named mutex `Local\SwitchboardRM.Running` claimed in `Program.Main`; a second start signals `Local\SwitchboardRM.Activate` (after `AllowSetForegroundWindow`) and exits; MainForm brings itself forward (from the tray too). `--updated` (installer relaunch after an update) waits up to 20 s for the old copy to exit. The crash marker is unaffected: `RunMarker` already ignores a marker whose process is still a running Switchboard |
 | `PopoutForm.cs` | Pop out to own window (3.24.0): any session (main or docked tab) in a window of its own. `MainForm.PopOut` moves the session's **controls** into `PopoutForm.Body` (window shown and handles created first, then the controls, then the empty page leaves its strip; never the page itself, lesson 26a); `ReturnFromPopout` reverses it into the strip it came from (`Session.Docked` = home). `Session.Popout` set while out; the page stays alive, keeps the title (the window follows `Page.TextChanged`) and its Tag gives the badge (`ThemedTabControl.DrawBadge`, shared with the strips). `ContentHost(s)` = where the controls are (the reconnect overlay goes there); `ShowSession(s)` brings a session forward either way. Bar: Return, Full screen (RDP/VNC; borderless over the screen, bar kept: Esc belongs to the session), Keep on top, Ctrl+Alt+Del, Reconnect. × closes the session (`CloseRequested`, ask = false), Ctrl+Shift+W asks; MainForm closes the window itself with `ClosingQuietly`. Saved in `tabs.json` after the tabs (`TabState.PoppedOut`, `WindowBounds`, `WindowMaximized`, `WindowFullScreen`, `WindowOnTop`); restored ones always reconnect at once (no placeholder) and go back out via `PopOutRestored`. Independent windows (no owner): they don't follow the main window to the tray |
 | `Backup.cs`, `BackupForms.cs` | Export / import (3.27.0): one `.sbexport` = zip of `manifest.json` (format `switchboard-export`, version 1), `settings.json` (`Backup.PortableCopy`: AppSettings minus PC-only `ThisPcOnly`: window bounds, update bookkeeping, hints, current Profile), `connections.json`, `aws-profiles.json` (`ReadAwsSections`: `[default]`, `[profile X]`, `[sso-session X]` from config only, credential keys and nested service blocks skipped; applied with `Aws.SetSectionValues` after a `config.switchboard-backup`), `tabs.json` (`CaptureTabs`, scrollback cleared; import opens them via `OpenTabsAsync`, the start-up restore path), `passwords.encrypted.json` (Credential Manager entries via `ListUsers`/`Read`, AES-256-GCM, PBKDF2-SHA256 600k; wrong password = `DecryptSecrets` null). Connections merge by ID then protocol/host/port, or replace (backup first). Settings import copies onto the live `_settings` (else the next save would overwrite it), then re-applies look and columns |
+| `SerialConsole.cs` | EC2 Serial Console (3.28.0): `NewKey` (RSA 2048; PEM PKCS#1 for ssh, `OpenSshPublicKey` writes the `ssh-rsa` line itself), `SendKeyAsync` (AWSSDK.EC2InstanceConnect `SendSerialConsoleSSHPublicKey`, port 0, valid 60 s), `WriteKeyFile` (`%LOCALAPPDATA%\SwitchboardRM\serial-keys`, ACL = this user only, else OpenSSH refuses it; deleted after 30 s / on end, leftovers by `CleanUp` at start), `Command` (`<id>.port0@serial-console.ec2-instance-connect.<region>.aws`, `-e none` so ~ and Esc reach SAC, `IdentitiesOnly`, no agent, `accept-new`), `Explain` (SDK exceptions → plain text; `AccessDisabled` → MainForm offers `EnableSerialConsoleAccess`). MainForm: `OpenSerialAsync` / `RunSerialAsync`, tabs badged `COM` (red, `SerialBadge` / `SerialTitle`, not `Badged`), `Session.Serial` (Kind stays Ssh; not saved in tabs.json; Reconnect → `RunSerialAsync`). Menu items need a running EC2 server, not Online (works without SSM) |
 | `ConnectAsForm.cs` | Connect as dialog; the session carries `AsUser` / `AsPassword` (memory only), used by `StartRdpAsync` and `SshCommand`, kept on reconnect; Connect as always opens its own tab |
 | `Connections.cs`, `ConnectionImport.cs` | Saved connections (connections.json), connection dialog (also "connect now"), importers |
 | `CredentialStore.cs` | Windows Credential Manager (`SwitchboardRM:<user>`) |
@@ -223,6 +224,13 @@ deferred because nobody can test SSO yet).
 Expiry from `aws_expiration` in the credentials file; countdown in the toolbar; periodic AWS identity check;
 "Keep me signed in" renews in the background before expiry; paused while Windows is locked/asleep (cancels a running
 renewal); sign-out on close removes only temporary keys (never the `[profile]` heading).
+
+### 7.3b Automatic refresh of the server list
+`AppSettings.AutoRefreshMinutes` (default 5, 0 = off; Settings > AWS profile > Server list). `_autoRefreshTimer`
+ticks each minute; `AutoRefreshTickAsync` reloads when `_lastInventoryLoad` (set by every load) is older than the
+interval, skipping while signed out, `_paused`, `_busy`/`_renewing`, minimized/hidden or the list menu is open. Any
+region error keeps the old list (logged; no dialog, no `SetAuth`). `ApplyInventoryQuietly` keeps all selected IDs
+and the top visible item.
 
 ### 7.4 Tunnels, RDP, SSH
 SDK `StartSession` (port forwarding) → `session-manager-plugin.exe` carries the data channel to a local port →
@@ -298,6 +306,13 @@ classes `internal` unless needed otherwise. Comments explain *why* (the code sho
 `OnHandleCreated`. Settings: add properties to `AppSettings` with safe defaults; removed properties are simply ignored
 when old `settings.json` files load. **Never write next to the exe** (it may live in Program Files): use
 `%APPDATA%\SwitchboardRM` (settings) or `%LOCALAPPDATA%\SwitchboardRM` (logs, WebView2 data).
+
+**Errors shown to the user** go through `Aws.Friendly(ex)` (or `Aws.FriendlyText` for plugin/CLI output): a one-line
+summary for known AWS codes (not running, agent not connected, no permission with the action named, sign-in expired,
+throttled, not found ...), else AWS's first sentence without codes/request IDs/blobs; it logs the full error itself.
+`Aws.Describe` is for log lines only. **Don't offer what the server's state can't do:** grey it out and say why
+(Server window: `Gate(Need.Running|Agent, ...)` + `NeedNote`, applied by `ApplyAvailability` after each details load;
+`ServerDetails.AgentOnline` null = unknown, which doesn't block). Start / start-and-connect stay available.
 
 **UI text**: plain, specific English. Say what will happen and what it affects ("The server keeps running; only this
 tab closes."). No jargon where a plain word works. Dialog questions for destructive actions; none for harmless ones.

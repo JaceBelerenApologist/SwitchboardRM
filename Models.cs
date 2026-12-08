@@ -105,6 +105,8 @@ internal sealed class AppSettings
     public string Profile { get; set; } = "";   // empty until the first profile is picked or added
     public string Username { get; set; } = "";
     public List<string> ScanRegions { get; set; } = new() { "ca-central-1", "ca-west-1" };
+    /// <summary>Reload the server list in the background every this many minutes (0 = only when asked).</summary>
+    public int AutoRefreshMinutes { get; set; } = 5;
     /// <summary>The KMS key last used for new disks, per region ("" = AWS managed); offered first next time.</summary>
     public Dictionary<string, string> LastKmsKeys { get; set; } = new();
     public bool WindowsOnly { get; set; } = true;

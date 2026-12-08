@@ -37,6 +37,8 @@ internal sealed class Session
     /// <summary>Connect as: this tab's own user (and typed password, kept in memory only); null = the usual credentials.</summary>
     public string AsUser;
     public string AsPassword = "";
+    /// <summary>EC2 Serial Console (an SSH terminal to AWS's serial console endpoint, not through a tunnel); not reopened at start-up.</summary>
+    public bool Serial;
 }
 
 /// <summary>How startup went: ready to use, or the user needs to sign in first.</summary>
@@ -169,6 +171,10 @@ internal sealed class MainForm : Form
     private readonly ToolStripMenuItem _miConnectRdp = new("Connect with Remote Desktop");
     private readonly ToolStripMenuItem _miConnectVnc = new("Connect with VNC");
     private readonly ToolStripMenuItem _miConnectAs = new("Connect &as ...");
+    private readonly ToolStripMenuItem _miSerial = new("Serial console")
+    { ToolTipText = "The server's serial port, through AWS rather than Session Manager: works when the network, agent, RDP or SSH don't (Windows: the SAC> prompt)" };
+    private readonly ToolStripMenuItem _smSerial = new("Seria&l console")
+    { ToolTipText = "The server's serial port, through AWS rather than Session Manager: works when the network, agent, RDP or SSH don't (Windows: the SAC> prompt)" };
     private readonly ToolStripMenuItem _smStart = new("&Start");
     private readonly ToolStripMenuItem _smStop = new("S&top ...");
     private readonly ToolStripMenuItem _smReboot = new("&Reboot ...");
@@ -445,7 +451,7 @@ internal sealed class MainForm : Form
         var server = new ToolStripMenuItem("&Server");
         server.DropDownItems.AddRange(new ToolStripItem[]
         {
-            _smConnect, _smConnectSsh, _smConnectRdp,
+            _smConnect, _smConnectSsh, _smConnectRdp, _smSerial,
             new ToolStripSeparator(),
             _smStart, _smStop, _smReboot,
             new ToolStripSeparator(),
@@ -546,6 +552,8 @@ internal sealed class MainForm : Form
         foreach (var item in new ToolStripItem[] { _miConnectRdp, _smConnectRdp })
             item.Click += async (_, _) => { var i = Selected(); if (i != null) await ConnectAsync(i, Protocol.Rdp); };
         _miConnectVnc.Click += async (_, _) => { var i = Selected(); if (i != null) await ConnectAsync(i, Protocol.Vnc); };
+        foreach (var item in new ToolStripItem[] { _miSerial, _smSerial })
+            item.Click += async (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } i) await OpenSerialAsync(i); };
         foreach (var item in new ToolStripItem[] { _miStart, _btnStart, _smStart }) item.Click += start;
         foreach (var item in new ToolStripItem[] { _miStop, _btnStop, _smStop }) item.Click += stop;
         foreach (var item in new ToolStripItem[] { _miReboot, _btnReboot, _smReboot }) item.Click += reboot;
@@ -557,7 +565,7 @@ internal sealed class MainForm : Form
         _list.SelectedIndexChanged += (_, _) => UpdateActionStates();
         _listMenu.Items.AddRange(new ToolStripItem[]
         {
-            _miConnect, _miConnectSsh, _miConnectRdp, _miConnectVnc, _miConnectAs,
+            _miConnect, _miConnectSsh, _miConnectRdp, _miConnectVnc, _miConnectAs, _miSerial,
             new ToolStripSeparator(),
             _miStart, _miStop, _miReboot,
             new ToolStripSeparator(),
@@ -591,7 +599,8 @@ internal sealed class MainForm : Form
                 return;
             }
             foreach (ToolStripItem item in _listMenu.Items) item.Visible = true;
-            _miClone.Visible = _miManage.Visible = _miTerminate.Visible = Selected() is { IsEc2: true, IsSaved: false };   // EC2 servers only
+            _miClone.Visible = _miManage.Visible = _miTerminate.Visible = _miSerial.Visible =
+                Selected() is { IsEc2: true, IsSaved: false };   // EC2 servers only
             _miForward.Visible = Selected() is { IsSaved: false, Managed: true };   // through Session Manager
         };
         _list.ContextMenuStrip = _listMenu;
@@ -857,6 +866,9 @@ internal sealed class MainForm : Form
         };
         _timer.Tick += (_, _) => PollSessions();
         _timer.Start();
+        _autoRefreshTimer.Tick += async (_, _) => await AutoRefreshTickAsync();
+        _autoRefreshTimer.Start();
+        _ = Task.Run(SerialConsole.CleanUp);   // one-off serial console keys left by a run that ended early
         _updateTimer.Tick += async (_, _) =>
         {
             _updateTimer.Interval = 6 * 60 * 60 * 1000;   // after the first, look every few hours whether a day has passed
@@ -996,6 +1008,7 @@ internal sealed class MainForm : Form
 
         _timer.Stop();
         _authTimer.Stop();
+        _autoRefreshTimer.Stop();
         int awsSessions = _sessions.Count(x => x.Tunnel != null);
         bool signOut = _settings.SignOutOnClose && !_updating;   // an update restarts Switchboard: stay signed in
         Hide();
@@ -1079,7 +1092,7 @@ internal sealed class MainForm : Form
         catch (Exception ex)
         {
             Log.Write("Sign out failed: " + ex);
-            MessageBox.Show(this, "Couldn't sign out: " + ex.Message, AppInfo.ShortName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "Couldn't sign out: " + Aws.Friendly(ex), AppInfo.ShortName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -1204,12 +1217,70 @@ internal sealed class MainForm : Form
         catch (Exception ex)
         {
             Log.Write("Refresh failed: " + ex);
-            MessageBox.Show(this, ex.Message, "Refresh failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, Aws.Friendly(ex), "Refresh failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally { SetBusy(false, null); }
 
         if (needLogin && Ask("Your AWS session looks expired or missing. Sign in now?"))
             await SignInAsync();
+    }
+
+    // ---------------------------------------------------------------- automatic refresh
+
+    private readonly System.Windows.Forms.Timer _autoRefreshTimer = new() { Interval = 60_000 };   // checks once a minute
+    private DateTime _lastInventoryLoad = DateTime.MinValue;
+    private bool _autoRefreshing;
+
+    /// <summary>
+    /// Every minute: if the list is older than the chosen interval (Settings > AWS profile > Server list), reload it
+    /// quietly. Skipped while signed out, locked or asleep, while something else is loading or a menu is open, and while
+    /// the window is minimized or in the tray (it catches up within a minute of coming back).
+    /// </summary>
+    private async Task AutoRefreshTickAsync()
+    {
+        int minutes = _settings.AutoRefreshMinutes;
+        if (minutes <= 0 || _autoRefreshing || _busy || _renewing || _paused || _authArn == null) return;
+        if (!Visible || WindowState == FormWindowState.Minimized || _listMenu.Visible) return;
+        if (_lastInventoryLoad == DateTime.MinValue || DateTime.Now - _lastInventoryLoad < TimeSpan.FromMinutes(minutes)) return;
+
+        _autoRefreshing = true;
+        try
+        {
+            string profile = Profile;
+            var regions = _settings.ScanRegions.ToList();
+            var (items, errors) = await Task.Run(() => InventoryService.LoadAsync(profile, regions));
+            _lastInventoryLoad = DateTime.Now;   // failed or not: try again after the next interval, not every minute
+            if (errors.Count > 0)
+            {
+                // keep the list as it is rather than drop a region's servers over a passing network problem; a sign-in
+                // that has run out is the heartbeat's business (it shows in the toolbar)
+                Log.Write("Automatic refresh skipped: " + string.Join(" | ", errors));
+                return;
+            }
+            if (_busy || Profile != profile) return;   // a manual refresh or a profile change got there first
+            ApplyInventoryQuietly(items);
+        }
+        catch (Exception ex) { Log.Write("Automatic refresh failed: " + ex.Message); }
+        finally { _autoRefreshing = false; }
+    }
+
+    /// <summary>Show a freshly loaded list without disturbing the user: same selected servers, same scroll position.</summary>
+    private void ApplyInventoryQuietly(List<Instance> items)
+    {
+        var selected = _list.SelectedItems.Cast<ListViewItem>().Select(x => (x.Tag as Instance)?.Id).Where(x => x != null).ToHashSet();
+        string topId = (_list.TopItem?.Tag as Instance)?.Id;
+        _aws = items;
+        if (_pendingRestore.Count > 0 && _aws.Count > 0) BeginInvoke(new Action(async () => await RestorePendingAsync()));
+        ComposeList();
+        RebuildList();
+        if (selected.Count > 1)
+            foreach (ListViewItem it in _list.Items) it.Selected = it.Tag is Instance i && selected.Contains(i.Id);
+        if (topId != null)
+        {
+            var top = _list.Items.Cast<ListViewItem>().FirstOrDefault(it => (it.Tag as Instance)?.Id == topId);
+            if (top != null) try { _list.TopItem = top; } catch { /* not in a view that has one */ }
+        }
+        _ = ProbeSavedAsync();
     }
 
     /// <summary>Load the server list into the window. True if AWS said the sign-in has expired.</summary>
@@ -1218,6 +1289,7 @@ internal sealed class MainForm : Form
         string profile = Profile;
         var regions = _settings.ScanRegions.ToList();
         var (items, errors) = await Task.Run(() => InventoryService.LoadAsync(profile, regions));
+        _lastInventoryLoad = DateTime.Now;
         _aws = items;
         if (_pendingRestore.Count > 0 && _aws.Count > 0) BeginInvoke(new Action(async () => await RestorePendingAsync()));
         ComposeList();
@@ -1344,14 +1416,8 @@ internal sealed class MainForm : Form
                     }
                     return;
                 }
-                string why = inst.State switch
-                {
-                    "pending" => "is still starting. Try again in a minute.",
-                    "stopping" or "shutting-down" => "is shutting down.",
-                    "running" when !inst.Managed => "isn't managed by Systems Manager (no SSM agent registered), so Switchboard can't reach it.",
-                    _ => "is not Online in Systems Manager, so it can't be reached right now.",
-                };
-                MessageBox.Show(this, $"{inst.Name} {why}", "Cannot connect", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, $"Can't connect to {inst.Name}: {OfflineReason(inst)}", "Cannot connect",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             if (protocol == Protocol.Ssh)
@@ -1435,8 +1501,24 @@ internal sealed class MainForm : Form
     /// Connect as: the server's usual protocol, with another user (and, for Remote Desktop, optionally a password),
     /// in a tab of its own.
     /// </summary>
+    /// <summary>Why Session Manager can't reach an AWS server right now, in one short sentence (with the way in, if there is one).</summary>
+    private static string OfflineReason(Instance inst) => inst.State switch
+    {
+        "stopped" => "it's stopped. Start it first.",
+        "pending" => "it's still starting. Try again in a minute.",
+        "stopping" or "shutting-down" => "it's shutting down.",
+        "running" when !inst.Managed => "it has no SSM agent registered, so Session Manager can't reach it." +
+                                        (inst.IsEc2 ? " The serial console still can." : ""),
+        _ => "its SSM agent isn't connected." + (inst.IsEc2 && inst.State == "running" ? " The serial console still works." : ""),
+    };
+
     private async Task ConnectAsAsync(Instance inst)
     {
+        if (!inst.IsSaved && !inst.Online && !(inst.IsEc2 && inst.State == "stopped"))
+        {
+            SetStatus($"Can't connect to {inst.Name}: {OfflineReason(inst)}");
+            return;
+        }
         var protocol = DefaultProtocol(inst);
         using var f = new ConnectAsForm(inst.Name, protocol == Protocol.Rdp, _settings.RecentConnectAs);
         if (f.ShowDialog(this) != DialogResult.OK) return;
@@ -2237,6 +2319,7 @@ internal sealed class MainForm : Form
         if (s.Reconnecting) { s.RetryNow?.TrySetResult(true); return; }
         Log.Write($"Reconnecting {s.Inst.Name} ({s.Kind}) from the tab menu");
         if (s.Kind == Protocol.Vnc) { await RestartVncAsync(s); return; }
+        if (s.Serial) { await RunSerialAsync(s, reconnect: true); return; }
         if (s.Kind == Protocol.Ssh)
         {
             await RunSshAsync(s, reconnect: true);
@@ -2304,7 +2387,7 @@ internal sealed class MainForm : Form
             catch (Exception ex)
             {
                 SetStatus("");
-                MessageBox.Show(this, $"Couldn't open a tunnel to {inst.Name} for VNC: {(ex is TunnelException ? ex.Message : Aws.Describe(ex))}",
+                MessageBox.Show(this, $"Couldn't open a tunnel to {inst.Name} for VNC: {(ex is TunnelException ? ex.Message : Aws.Friendly(ex))}",
                     "VNC", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -2350,7 +2433,7 @@ internal sealed class MainForm : Form
             s.Tunnel = null;
             if (!await EnsureSignedInAsync($"reconnecting to {s.Inst.Name}")) { SetStatus("Not signed in to AWS."); return; }
             try { s.Tunnel = await Tunnel.StartAsync(s.Inst, Profile, 5900); }
-            catch (Exception ex) { SetStatus($"Couldn't reopen the tunnel to {s.Inst.Name}: {ex.Message}"); return; }
+            catch (Exception ex) { SetStatus($"Couldn't reopen the tunnel to {s.Inst.Name}: {(ex is TunnelException ? ex.Message : Aws.Friendly(ex))}"); return; }
         }
         await s.Vnc.StartAsync(VncTarget(s).Host, VncTarget(s).Port);
     }
@@ -2421,6 +2504,8 @@ internal sealed class MainForm : Form
     /// <summary>What to save to reopen a session next time; null for one that isn't reopened (the Claude Code installer).</summary>
     private static TabState DescribeTab(Session s)
     {
+        // a serial console isn't reopened: AWS allows one session per server, and it's for one-off rescues
+        if (s.Serial) return null;
         var tab = new TabState { Name = s.Inst.Name, AsUser = s.AsUser, Docked = s.Docked };
         if (s.Web != null) tab.Kind = "claude-web";
         else if (s.Kind == Protocol.Local)
@@ -2777,6 +2862,11 @@ internal sealed class MainForm : Form
     /// <summary>Port forwarding through a server's Session Manager: to a port on the server, or a host behind it.</summary>
     private async Task StartPortForwardAsync(Instance inst)
     {
+        if (!inst.Online)
+        {
+            SetStatus($"No port forwarding to {inst.Name}: {OfflineReason(inst)}");
+            return;
+        }
         using var f = new PortForwardForm(inst.Name);
         if (f.ShowDialog(this) != DialogResult.OK) return;
         if (!await EnsureSignedInAsync($"forwarding a port through {inst.Name}")) { SetStatus("Not signed in to AWS."); return; }
@@ -2795,7 +2885,7 @@ internal sealed class MainForm : Form
         catch (Exception ex)
         {
             SetStatus("");
-            MessageBox.Show(this, $"The forward to {target} didn't start: {(ex is TunnelException ? ex.Message : Aws.Describe(ex))}",
+            MessageBox.Show(this, $"The forward to {target} didn't start: {(ex is TunnelException ? ex.Message : Aws.Friendly(ex))}",
                 "Port forwarding", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
@@ -2846,7 +2936,7 @@ internal sealed class MainForm : Form
             catch (Exception ex)
             {
                 SetStatus("");
-                MessageBox.Show(this, $"Couldn't read {from.Name}'s settings: {Aws.Describe(ex)}", "New server",
+                MessageBox.Show(this, $"Couldn't read {from.Name}'s settings: {Aws.Friendly(ex)}", "New server",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
@@ -3265,6 +3355,157 @@ internal sealed class MainForm : Form
         if (!string.IsNullOrWhiteSpace(_settings.SshKeyFile)) { args.Add("-i"); args.Add(_settings.SshKeyFile.Trim()); }
         args.Add(user.Length > 0 ? $"{user}@{host}" : host);
         return Quote(Tools.Ssh) + " " + string.Join(" ", args.Select(Quote));
+    }
+
+    // ---------------------------------------------------------------- EC2 Serial Console
+
+    /// <summary>Serial console tabs' badge: a red COM, unlike the orange AWS of the same server's RDP/SSH tabs.</summary>
+    private const string SerialBadge = "COM";
+
+    private string SerialTitle(Instance inst, string suffix) => _tabs.BadgeRoom(SerialBadge) + inst.Name + suffix;
+
+    /// <summary>A serial console tab for an EC2 server: its serial port through AWS (SerialConsole), in an SSH terminal.</summary>
+    private async Task OpenSerialAsync(Instance inst)
+    {
+        if (Tools.Ssh == null)
+        {
+            MessageBox.Show(this, "The OpenSSH client isn't installed on this PC, and the serial console needs it.\n\n" +
+                "Add it in Windows Settings > Apps > Optional features > OpenSSH Client, then try again.",
+                "Serial console", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (!await EnsureSignedInAsync($"opening {inst.Name}'s serial console"))
+        {
+            SetStatus($"No serial console for {inst.Name}: you're not signed in to AWS");
+            return;
+        }
+
+        var page = new TabPage(SerialTitle(inst, ""))
+            { BackColor = Theme.Current.Back, Tag = ThemedTabControl.BadgeTag(SerialBadge) };
+        var term = new TerminalHost { Dock = DockStyle.Fill };
+        term.AppShortcut += key => OnAppShortcut(key, _sessions.FirstOrDefault(x => x.Term == term));
+        term.CloseRequested += () => BeginInvoke(() =>
+        {
+            var ended = _sessions.FirstOrDefault(x => x.Term == term);
+            if (ended != null) CloseSession(ended);
+        });
+        page.Controls.Add(term);
+        var session = new Session { Inst = inst, Kind = Protocol.Ssh, Serial = true, Term = term, Page = page, Docked = _settings.DockNewTerminals };
+        _sessions.Add(session);
+        if (session.Docked)
+        {
+            _dockTabs.TabPages.Add(page);
+            _dockTabs.SelectedTab = page;
+            ShowDock(true);
+        }
+        else page = session.Page = ShowSessionTab(page, null, false);
+        term.SessionEnded += _ => page.Text = SerialTitle(inst, " (ended)");
+        term.ReconnectRequested += async () => await RunSerialAsync(session, reconnect: true);
+
+        try { await term.StartAsync(); }
+        catch (Exception ex)
+        {
+            Log.Write("Terminal failed to load: " + ex);
+            CloseSession(session);
+            MessageBox.Show(this, ex.Message, "Could not open the terminal", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        await RunSerialAsync(session, reconnect: false);
+    }
+
+    /// <summary>(Re)connect a serial console tab: a new key, sent to AWS, then ssh to the serial console endpoint.</summary>
+    private async Task RunSerialAsync(Session s, bool reconnect)
+    {
+        var inst = s.Inst;
+        var term = s.Term;
+        if (term == null || term.IsDisposed) return;
+        if (reconnect)
+        {
+            term.Reset();
+            s.Page.Text = SerialTitle(inst, "");
+            if (!await EnsureSignedInAsync($"reconnecting to {inst.Name}'s serial console"))
+            {
+                term.Fail("Not signed in to AWS.");
+                return;
+            }
+        }
+
+        term.Notice($"Opening the EC2 serial console of {inst.Name} ({inst.Id}, {inst.Region}) ...");
+        SetStatus($"Opening the serial console of {inst.Name} ...");
+        var (privatePem, publicKey) = await Task.Run(SerialConsole.NewKey);
+        bool enabledAccess = false;
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await SerialConsole.SendKeyAsync(Profile, inst, publicKey);
+                break;
+            }
+            catch (Exception ex)
+            {
+                Log.Write($"Serial console for {inst.Id}: {Aws.Describe(ex)}");
+                if (term.IsDisposed) return;
+                var (kind, message) = SerialConsole.Explain(ex, inst);
+                if (attempt == 1 && LoginPattern.IsMatch(Aws.Friendly(ex)))
+                {
+                    SetAuth(null);
+                    if (await EnsureSignedInAsync($"opening {inst.Name}'s serial console", knownExpired: true)) continue;
+                }
+                if (kind == SerialConsole.Problem.AccessDisabled && !enabledAccess &&
+                    Ask(message + "\n\nTurn on serial console access for the account in " + inst.Region + " now? " +
+                        "Everyone with permission in this account can then use serial consoles in that region " +
+                        "(their IAM permissions still decide who can)."))
+                {
+                    try
+                    {
+                        await SerialConsole.EnableAccessAsync(Profile, inst.Region);
+                        Log.Write($"Serial console access turned on for the account in {inst.Region}");
+                        term.Notice($"Serial console access turned on for the account in {inst.Region}.");
+                        enabledAccess = true;
+                        continue;
+                    }
+                    catch (Exception enableEx)
+                    {
+                        Log.Write($"Turning on serial console access failed: {Aws.Describe(enableEx)}");
+                        message = "Couldn't turn on serial console access: " + SerialConsole.Explain(enableEx, inst).Message;
+                    }
+                }
+                term.Fail(message);
+                SetStatus($"No serial console for {inst.Name}");
+                return;
+            }
+        }
+        if (term.IsDisposed) return;
+
+        string keyFile;
+        try { keyFile = SerialConsole.WriteKeyFile(privatePem); }
+        catch (Exception ex)
+        {
+            Log.Write("Serial console: couldn't write the key file: " + ex);
+            term.Fail("Couldn't write the one-off key file: " + ex.Message);
+            return;
+        }
+        // ssh reads the key within seconds, and AWS forgets it after 60: the file goes as soon as it can
+        _ = Task.Delay(TimeSpan.FromSeconds(30)).ContinueWith(_ => SerialConsole.DeleteKeyFile(keyFile));
+        term.SessionEnded += _ => SerialConsole.DeleteKeyFile(keyFile);
+
+        string cmd = SerialConsole.Command(Tools.Ssh, keyFile, inst.Id, inst.Region);
+        Log.Write("Serial console: " + cmd);
+        if (inst.Platform == "Windows")
+        {
+            term.Notice("Windows answers with SAC (the SAC> prompt). Press Enter if nothing shows. Then:");
+            term.Notice("  cmd            make a command prompt channel        ch -si 1   switch to it (then sign in)");
+            term.Notice("  Esc, Tab       next channel                          Esc, Tab, 0   back to SAC>");
+            term.Notice("No SAC> at all? It must be turned on in the server first: bcdedit /ems on, then restart.");
+        }
+        else
+        {
+            term.Notice("Press Enter if nothing shows. The login prompt needs a user with a password (SSH keys don't work here).");
+        }
+        term.Notice("Only one serial console session per server at a time; close this tab to free it.");
+        term.Run(cmd);
+        term.FocusTerminal();
+        SetStatus($"Serial console: {inst.Name}");
     }
 
     /// <summary>The usual login for common Linux images on EC2.</summary>
@@ -4080,6 +4321,12 @@ internal sealed class MainForm : Form
         // AWS servers can use either; a saved connection has its own protocol
         foreach (var x in new ToolStripItem[] { _miConnectSsh, _smConnectSsh, _miConnectRdp, _smConnectRdp, _miConnectVnc })
             x.Enabled = canConnect && i is { IsSaved: false } && i.Online;
+        _miConnectAs.Enabled = canConnect;
+        // a forward goes through Session Manager: only to a server whose agent is connected
+        _miForward.Enabled = i is { IsSaved: false, Online: true } && !busy;
+        // the serial console doesn't need Session Manager (that's the point), only a running EC2 server
+        foreach (var x in new ToolStripItem[] { _miSerial, _smSerial })
+            x.Enabled = i is { IsEc2: true, IsSaved: false, State: "running" } && !busy;
         foreach (var x in new ToolStripItem[] { _miStart, _btnStart, _smStart }) x.Enabled = canStart;
         foreach (var x in new ToolStripItem[] { _miStop, _btnStop, _smStop, _miReboot, _btnReboot, _smReboot }) x.Enabled = canStopOrReboot;
         _smCopyId.Enabled = i is { IsSaved: false };
@@ -4739,8 +4986,9 @@ internal sealed class MainForm : Form
             // the server as the list has it now: s.Inst is a copy from when the tab connected, so its status never moves
             // on (a saved connection's stayed at "Checking ..." for good, since its reachability check comes later)
             var tip = TipFor(_all.FirstOrDefault(x => x.Id == s.Inst.Id) ?? s.Inst);
-            string how = (s.Kind switch { Protocol.Rdp => "Remote Desktop", Protocol.Ssh => "SSH", _ => "VNC" }) +
-                         (s.Inst.IsSaved ? "" : " through Session Manager") + (s.AsUser != null ? $", as {s.AsUser}" : "");
+            string how = s.Serial ? "EC2 Serial Console (not through Session Manager)"
+                : (s.Kind switch { Protocol.Rdp => "Remote Desktop", Protocol.Ssh => "SSH", _ => "VNC" }) +
+                  (s.Inst.IsSaved ? "" : " through Session Manager") + (s.AsUser != null ? $", as {s.AsUser}" : "");
             string state = TabStateText(s);
             tip.Rows.Insert(0, ("Connection", how, null));
             tip.Rows.Insert(1, ("This tab", state, StatusColor(state)));
@@ -4812,7 +5060,7 @@ internal sealed class MainForm : Form
         {
             _actions.Remove(inst.Id);
             UpdateRow(inst);
-            string msg = Aws.Describe(ex);
+            string msg = Aws.Friendly(ex);
             Log.Write($"{verb} {inst.Name} failed: {msg}");
             if (LoginPattern.IsMatch(msg)) SetAuth(null);
             if (msg.Contains("UnauthorizedOperation", StringComparison.OrdinalIgnoreCase))

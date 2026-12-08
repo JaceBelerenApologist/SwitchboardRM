@@ -907,6 +907,8 @@ internal sealed class ThemedTabControl : TabControl
             "RDP" => (Color.FromArgb(0x5B, 0x5E, 0xC5), Color.White),
             "SSH" => (Color.FromArgb(0x94, 0x47, 0x92), Color.White),
             "VNC" => (Color.FromArgb(0x14, 0xB8, 0xA6), Color.FromArgb(0x10, 0x2A, 0x27)),
+            // EC2 Serial Console: red, so it never looks like the same server's RDP/SSH tab (AWS orange)
+            "COM" => (Color.FromArgb(0xD1, 0x34, 0x38), Color.White),
             _ => (p.Accent, p.AccentText),
         };
         if (!selected) { fill = Blend(fill, p.Back, 0.35); fore = Blend(fore, fill, 0.15); }

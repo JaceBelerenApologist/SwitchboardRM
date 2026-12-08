@@ -69,6 +69,9 @@ internal sealed class ServerDetails
     public List<KeyValuePair<string, string>> Tags = new();   // without Name and aws: tags
     public bool TerminationProtection, StopProtection, DetailedMonitoring;
     public string ShutdownBehavior = "stop";
+    /// <summary>The SSM agent reports Online; null when that couldn't be read.</summary>
+    public bool? AgentOnline;
+    public bool IsRunning => State == "running";
 }
 
 /// <summary>
@@ -179,6 +182,18 @@ internal static class ServerAdmin
         d.TerminationProtection = B((await Attr("disableApiTermination"))?.DisableApiTermination);
         d.StopProtection = B((await Attr("disableApiStop"))?.DisableApiStop);
         d.ShutdownBehavior = (await Attr("instanceInitiatedShutdownBehavior"))?.InstanceInitiatedShutdownBehavior is { Length: > 0 } sb ? sb : "stop";
+
+        // whether Systems Manager can reach it (Run command, patches, the in-OS disk steps need that)
+        try
+        {
+            using var ssm = new Amazon.SimpleSystemsManagement.AmazonSimpleSystemsManagementClient(Aws.Credentials(profile), Aws.Region(region));
+            var agent = L((await ssm.DescribeInstanceInformationAsync(new Ssm.DescribeInstanceInformationRequest
+            {
+                Filters = new List<Ssm.InstanceInformationStringFilter> { new() { Key = "InstanceIds", Values = new List<string> { instanceId } } },
+            }, ct)).InstanceInformationList).FirstOrDefault();
+            d.AgentOnline = agent?.PingStatus?.Value == "Online";
+        }
+        catch { d.AgentOnline = null; }   // unknown (e.g. no permission): don't block anything over it
         return d;
     }
 

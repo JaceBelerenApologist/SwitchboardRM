@@ -34,6 +34,12 @@ can reach it, without opening the AWS console.
 - **Connect as**: another user for one connection, in a tab of its own.
 - **Port forwarding** through a server: any port on it (SQL Server, HTTPS, WinRM ...) or on a host behind it (an RDS
   database, an internal site), as `localhost:<port>` on your PC.
+- **Serial console** (EC2 Serial Console) in a terminal tab: the server's serial port, reached through AWS rather than
+  Session Manager, for when its network, agent, Remote Desktop or SSH are broken. Windows servers give the SAC> prompt.
+  Needs a Nitro-based instance, serial console access on for the account (Switchboard offers to turn it on), outbound
+  port 22 to AWS, and on Linux a user with a password. A new key is used each time and deleted straight after.
+- The server list **refreshes itself** every 5 minutes (Settings > AWS profile > Server list: off, or 2 minutes to an
+  hour), keeping your selection and scroll position.
 - A lost connection (network change, sleep, a server restart) **reconnects in the same tab**; Windows keeps the
   session, so you land back where you were. Tabs can also be reconnected from their right-click menu.
 - **Send Ctrl+Alt+Del** to a Remote Desktop session from its tab's menu (or Ctrl+Alt+End inside it).
@@ -95,6 +101,7 @@ can reach it, without opening the AWS console.
 |---|---|
 | Server list | `ec2:DescribeInstances`, `ssm:DescribeInstanceInformation` |
 | Connecting, port forwarding | `ssm:StartSession` (instances and the `AWS-StartPortForwardingSession` / `AWS-StartPortForwardingSessionToRemoteHost` documents), `ssm:TerminateSession` |
+| Serial console | `ec2-instance-connect:SendSerialConsoleSSHPublicKey`; to turn access on for the account, `ec2:EnableSerialConsoleAccess` |
 | Start, stop, reboot, terminate | `ec2:StartInstances`, `ec2:StopInstances`, `ec2:RebootInstances`, `ec2:TerminateInstances` |
 | Server window | `ec2:Describe*`, `ec2:GetConsoleScreenshot`, `ec2:GetConsoleOutput`, `ec2:CreateTags`, `ec2:DeleteTags`, `ec2:ModifyInstanceAttribute`, `ec2:Monitor/UnmonitorInstances`, `ec2:ModifyVolume`, `ec2:CreateVolume`, `ec2:AttachVolume`, `ec2:DetachVolume`, `ec2:ModifyNetworkInterfaceAttribute`, `ec2:Assign/UnassignPrivateIpAddresses`, `ec2:Associate/Replace/DisassociateIamInstanceProfile`, `ec2:CreateImage`, `ec2:CreateSnapshots`, `iam:PassRole` |
 | Run command, patches, inventory | `ssm:SendCommand`, `ssm:GetCommandInvocation`, `ssm:DescribeInstancePatchStates`, `ssm:DescribeInstancePatches`, `ssm:ListInventoryEntries` |
@@ -164,7 +171,7 @@ Then click **Sign in**.
 | Ctrl+, | Settings |
 | Ctrl+Alt+End | Ctrl+Alt+Del inside a Remote Desktop session |
 
-- **Right-click a server** for Connect (and Connect with SSH / Remote Desktop / VNC), Connect as, Manage server, Port forwarding, New server like this one,
+- **Right-click a server** for Connect (and Connect with SSH / Remote Desktop / VNC), Connect as, Serial console, Manage server, Port forwarding, New server like this one,
   Start / Stop / Reboot (on every selected server) and Terminate.
 - **Right-click a tab** for Reconnect, Send Ctrl+Alt+Del, Move left / right, Pop out to own window, Dock to bottom
   and Close. A popped-out window's bar has Return to main window, Full screen, Keep on top, Ctrl+Alt+Del and

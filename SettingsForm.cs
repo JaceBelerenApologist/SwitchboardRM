@@ -54,6 +54,12 @@ internal sealed class SettingsForm : Form
     // profile page
     private readonly ComboBox _cboProfile = new() { Width = ContentWidth, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly Label _lblProfileStatus = Muted("");
+    private readonly ComboBox _cboAutoRefresh = new() { Width = 220, DropDownStyle = ComboBoxStyle.DropDownList };
+    private static readonly (string Label, int Minutes)[] AutoRefreshChoices =
+    {
+        ("Off (F5 or the refresh button)", 0), ("Every 2 minutes", 2), ("Every 5 minutes", 5), ("Every 10 minutes", 10),
+        ("Every 15 minutes", 15), ("Every 30 minutes", 30), ("Every hour", 60),
+    };
     private readonly FlowLayoutPanel _regionPanel = new()
     {
         FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoSize = true,
@@ -125,6 +131,20 @@ internal sealed class SettingsForm : Form
         _chkSignOut.Checked = settings.SignOutOnClose;
         _chkSignOut.CheckedChanged += (_, _) => { _settings.SignOutOnClose = _chkSignOut.Checked; _settings.Save(); };
         _chkAutoRenew.CheckedChanged += (_, _) => { _settings.KeepSignedIn = _chkAutoRenew.Checked; _settings.Save(); };
+        foreach (var (label, _) in AutoRefreshChoices) _cboAutoRefresh.Items.Add(label);
+        int current = Array.FindIndex(AutoRefreshChoices, c => c.Minutes == settings.AutoRefreshMinutes);
+        if (current < 0)   // a value typed into settings.json by hand: show it as it is
+        {
+            _cboAutoRefresh.Items.Add($"Every {settings.AutoRefreshMinutes} minutes");
+            current = _cboAutoRefresh.Items.Count - 1;
+        }
+        _cboAutoRefresh.SelectedIndex = current;
+        _cboAutoRefresh.SelectedIndexChanged += (_, _) =>
+        {
+            if (_cboAutoRefresh.SelectedIndex < AutoRefreshChoices.Length)
+                _settings.AutoRefreshMinutes = AutoRefreshChoices[_cboAutoRefresh.SelectedIndex].Minutes;
+            _settings.Save();
+        };
 
         BuildChrome();
         _pages.Add(BuildProfilePage());
@@ -432,6 +452,14 @@ internal sealed class SettingsForm : Form
                   "profiles run \"aws sso logout\"), after ending your open sessions. Other tools using the same " +
                   "profile, such as the AWS CLI, are signed out too. AWS > Sign out does it at any time."),
             Muted("The refresh icon on the toolbar (or F5) only reloads the server list. It doesn't sign in again."),
+
+            Heading("Server list"),
+            FieldLabel("Refresh automatically"),
+            _cboAutoRefresh,
+            Muted("Reloads the server list in the background, so servers started, stopped or added elsewhere (the AWS " +
+                  "console, another person) show up without pressing F5. Your selection and scroll position stay put. " +
+                  "It waits while you're signed out, Windows is locked, or Switchboard is minimized or in the tray, and " +
+                  "if a region can't be reached the list is left as it was until the next try."),
 
             Heading("Regions"),
             Muted("Tick the AWS regions to look for servers in. Each extra region adds a little to how long the list " +
@@ -805,6 +833,14 @@ internal sealed class SettingsForm : Form
             Heading("Host keys"),
             Muted("ssh asks before trusting a new server and remembers it in ~/.ssh/known_hosts. Servers reached " +
                   "through AWS are remembered by instance ID, so the tunnel's changing local port doesn't matter."),
+
+            Heading("Serial console"),
+            Muted("Server > Serial console (or right-click an EC2 server) opens the server's serial port in a terminal " +
+                  "tab, through AWS's EC2 Serial Console rather than Session Manager, so it works when the server's " +
+                  "network, agent, Remote Desktop or SSH don't. Windows servers answer with SAC (the SAC> prompt). It " +
+                  "uses a new key each time, sent to AWS for 60 seconds and deleted from this PC straight after. It " +
+                  "needs a Nitro-based server, serial console access turned on for the AWS account (Switchboard offers " +
+                  "to do it), outbound port 22 to AWS, and on Linux a user with a password."),
         });
         return page;
     }

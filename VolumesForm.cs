@@ -199,7 +199,7 @@ internal sealed class VolumesForm : Form
             Status($"{_volumes.Count} volumes and {_snapshots.Count} snapshots, read {DateTime.Now:HH:mm}.");
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { Status("Couldn't read the volumes: " + Aws.Describe(ex), accent: true); }
+        catch (Exception ex) { Status("Couldn't read the volumes: " + Aws.Friendly(ex), accent: true); }
         finally { _busy = false; UseWaitCursor = false; }
     }
 
@@ -348,7 +348,7 @@ internal sealed class VolumesForm : Form
         if (v.Attached || v.State != "available") { Status($"{v.Label} is already attached (or not available).", accent: true); return; }
         List<InstanceChoice> servers;
         try { servers = await VolumeAdmin.InstancesInZoneAsync(_profile, v.Region, v.Zone, _cts.Token); }
-        catch (Exception ex) { Status("Couldn't list the servers: " + Aws.Describe(ex), accent: true); return; }
+        catch (Exception ex) { Status("Couldn't list the servers: " + Aws.Friendly(ex), accent: true); return; }
         if (servers.Count == 0) { Status($"No servers in {v.Zone} to attach {v.Label} to (a volume attaches only within its zone).", accent: true); return; }
         using var f = new ChoiceForm($"Attach {v.Label}", $"Server in {v.Zone}", servers.Cast<object>(), "Attach",
             "Attached as the server's next free device. Bring it online in the operating system afterwards.");
@@ -376,7 +376,7 @@ internal sealed class VolumesForm : Form
             foreach (var v in chosen)
             {
                 try { await VolumeAdmin.DetachAsync(_profile, v.Region, v.Id, _cts.Token); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { problems.Add($"{v.Label}: {Aws.Describe(ex)}"); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { problems.Add($"{v.Label}: {Aws.Friendly(ex)}"); }
             }
             return Summary(chosen.Count - problems.Count, "detached", problems);
         });
@@ -396,7 +396,7 @@ internal sealed class VolumesForm : Form
             foreach (var v in chosen)
             {
                 try { await VolumeAdmin.SnapshotAsync(_profile, v.Region, v, $"Switchboard: {v.Label}", wait: false, null, _cts.Token); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { problems.Add($"{v.Label}: {Aws.Describe(ex)}"); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { problems.Add($"{v.Label}: {Aws.Friendly(ex)}"); }
             }
             return Summary(chosen.Count - problems.Count, "snapshot(s) started (they finish in the background)", problems);
         });
@@ -449,7 +449,7 @@ internal sealed class VolumesForm : Form
                     await VolumeAdmin.DeleteVolumeAsync(_profile, v.Region, v.Id, _cts.Token);
                     done++;
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException) { problems.Add($"{v.Label}: {Aws.Describe(ex)}"); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { problems.Add($"{v.Label}: {Aws.Friendly(ex)}"); }
             }
             return Summary(done, "deleted" + (snapshotFirst ? " (each after a final snapshot)" : ""), problems);
         });
@@ -526,7 +526,7 @@ internal sealed class VolumesForm : Form
             foreach (var s in chosen)
             {
                 try { await VolumeAdmin.DeleteSnapshotAsync(_profile, s.Region, s.Id, _cts.Token); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { problems.Add($"{s.Label}: {Aws.Describe(ex)}"); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { problems.Add($"{s.Label}: {Aws.Friendly(ex)}"); }
             }
             return Summary(chosen.Count - problems.Count, "deleted", problems);
         });
@@ -548,7 +548,7 @@ internal sealed class VolumesForm : Form
             result = await action();
         }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { result = Aws.Describe(ex); problem = true; }
+        catch (Exception ex) { result = Aws.Friendly(ex); problem = true; }
         finally { _busy = false; UseWaitCursor = false; }
         await LoadAsync();
         if (result != null) Status(result, accent: problem || result.Contains("didn't work"));

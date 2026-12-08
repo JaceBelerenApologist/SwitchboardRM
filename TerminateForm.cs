@@ -81,7 +81,7 @@ internal sealed class TerminateForm : Form
             _confirm.Enabled = !isProtected;
             if (!isProtected) _confirm.Focus();
         }
-        catch (Exception ex) { _info.Text = "Couldn't read the server: " + Aws.Describe(ex); }
+        catch (Exception ex) { _info.Text = "Couldn't read the server: " + Aws.Friendly(ex); }
     }
 
     private async Task TerminateAsync()
@@ -98,7 +98,7 @@ internal sealed class TerminateForm : Form
         }
         catch (Exception ex)
         {
-            _status.Text = "Not terminated: " + Aws.Describe(ex);
+            _status.Text = "Not terminated: " + Aws.Friendly(ex);
             _confirm.Enabled = true;
             _terminate.Enabled = _confirm.Text.Trim() == _name;
         }
