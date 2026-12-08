@@ -304,6 +304,7 @@ internal sealed class MainForm : Form
     {
         base.OnDpiChanged(e);
         TaskbarIcon.Apply(this);   // icon sizes follow the display scaling
+        BeginInvoke(SyncStripFonts);   // once WinForms has finished its own rescaling
     }
 
     private float _listFontApplied = 10F;   // the list font size setting last applied (the list starts at 10 pt)
@@ -998,7 +999,17 @@ internal sealed class MainForm : Form
         int awsSessions = _sessions.Count(x => x.Tunnel != null);
         bool signOut = _settings.SignOutOnClose && !_updating;   // an update restarts Switchboard: stay signed in
         Hide();
-        foreach (var s in _sessions.ToList()) CloseSession(s); // also asks AWS to end each tunnelled session
+        _tray.Visible = false;   // exiting: no icon left behind while the clean-up finishes
+        StartExitWatchdog();
+        Log.Write($"Closing: ending {_sessions.Count} session(s)");
+        foreach (var s in _sessions.ToList())
+        {
+            string title = s.Page?.Text?.Trim() ?? s.Kind.ToString();
+            var took = System.Diagnostics.Stopwatch.StartNew();
+            CloseSession(s); // also asks AWS to end each tunnelled session
+            if (took.ElapsedMilliseconds > 1000) Log.Write($"Closing: {title} took {took.ElapsedMilliseconds} ms");
+        }
+        Log.Write("Closing: sessions ended");
 
         if (awsSessions == 0 && !signOut)
         {
@@ -1032,6 +1043,25 @@ internal sealed class MainForm : Form
 
         _closeReady = true;
         Close();
+    }
+
+    private static int _exitWatchdog;
+
+    /// <summary>
+    /// Safety net once exiting is under way (window hidden): if Switchboard is still running 30 seconds later, something
+    /// in the clean-up is stuck, and the only way out used to be Task Manager (the tray icon stops responding while the
+    /// window's thread is stuck). Log it and end the process. Not reached by a normal exit, which takes a few seconds at
+    /// most (ending AWS sessions waits up to 5). Leftover AWS keys are removed at the next start, as after a crash.
+    /// </summary>
+    private static void StartExitWatchdog()
+    {
+        if (Interlocked.Exchange(ref _exitWatchdog, 1) != 0) return;
+        new Thread(() =>
+        {
+            Thread.Sleep(TimeSpan.FromSeconds(30));
+            Log.Write("Closing: still not finished after 30 seconds (see the Closing lines above for the last step); ending Switchboard");
+            try { System.Diagnostics.Process.GetCurrentProcess().Kill(); } catch { Environment.Exit(1); }
+        }) { IsBackground = true, Name = "exit-watchdog" }.Start();
     }
 
     /// <summary>AWS > Sign out: end open AWS sessions' access now (tabs stay open; their tunnels keep running).</summary>
@@ -2022,7 +2052,11 @@ internal sealed class MainForm : Form
             {
                 if (_settings.MinimizeToTray && Visible) HideToTray(closing: false);
             }
-            else _restoreState = WindowState;
+            else
+            {
+                _restoreState = WindowState;
+                SyncStripFonts();   // the scaling may have changed while it was minimized
+            }
         };
         UpdateTrayIcon();
     }
@@ -3710,6 +3744,7 @@ internal sealed class MainForm : Form
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        Log.Write("Closing: window closed");
         base.OnFormClosed(e);
     }
 
@@ -3800,13 +3835,43 @@ internal sealed class MainForm : Form
     /// </summary>
     private void RedrawAfterWake()
     {
+        SyncStripFonts();
         RedrawAllWindows();
         foreach (int delay in new[] { 1000, 3000 })
         {
             var t = new System.Windows.Forms.Timer { Interval = delay };
-            t.Tick += (_, _) => { t.Stop(); t.Dispose(); RedrawAllWindows(); };
+            t.Tick += (_, _) => { t.Stop(); t.Dispose(); SyncStripFonts(); RedrawAllWindows(); };
             t.Start();
         }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern uint GetDpiForSystem();
+
+    /// <summary>
+    /// The toolbar and menu bar use WinForms' default toolbar font, which WinForms rescales step by step as the window's
+    /// display scaling changes. After a night of sleep with screens coming and going (the window moving to the laptop
+    /// screen and back, partly while minimized), a step could be missed and the toolbar stayed at the laptop's scaling
+    /// while everything else was back at the monitor's. So the size is worked out from scratch here: the menu font's
+    /// size for the scaling the window is actually on now (fonts are drawn at the system scaling, hence the ratio).
+    /// </summary>
+    private void SyncStripFonts()
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            int dpi = (int)GetDpiForWindow(Handle), system = (int)GetDpiForSystem();
+            if (dpi <= 0 || system <= 0) return;
+            float want = SystemFonts.MenuFont.Size * dpi / system;
+            foreach (var strip in new ToolStrip[] { _tool, _menu })
+            {
+                var f = strip.Font;
+                if (Math.Abs(f.Size - want) < 0.25f) continue;
+                Log.Write($"Display scaling: {(strip == _tool ? "toolbar" : "menu bar")} text was {f.Size:0.##} pt, set to {want:0.##} pt (window {dpi} dpi, system {system} dpi)");
+                strip.Font = Theme.CreateFont(f.FontFamily.Name, want, f.Style);
+            }
+        }
+        catch (Exception ex) { Log.Write("Display scaling check failed: " + ex.Message); }
     }
 
     private static void RedrawAllWindows()

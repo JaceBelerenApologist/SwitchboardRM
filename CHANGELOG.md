@@ -3,6 +3,23 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.27.2 (2026-12-08)
+
+- Fixed: after a night of sleep with screens being disconnected and reconnected, the toolbar's text (and the menu
+  bar's) could stay at the laptop screen's scaling, larger than the rest of the window, until Switchboard was
+  restarted. The toolbar uses Windows' default toolbar font, which is rescaled step by step as the window moves between
+  screens, and a step could be missed while the window was minimized. Its size is now worked out from the scaling of
+  the screen the window is actually on: after waking, after a display change, when the window is restored and when it
+  moves to another screen. A correction is noted in the log.
+- Fixed: closing Switchboard could now and then leave it running with no window and a tray icon that didn't respond,
+  until it was ended in Task Manager. Closing a terminal tab waited for its console to shut down on the window's own
+  thread, while the console (whose hidden window belongs to Switchboard's window) could be waiting for that same
+  thread: each waited for the other. Terminals are now closed in the background, and their program is ended if it's
+  still running after 3 seconds.
+- Closing is safer and easier to diagnose: the tray icon goes as soon as the window does, each step of exiting is
+  logged ("Closing: ..." lines in app.log), and if exiting is still stuck after 30 seconds Switchboard ends itself
+  instead of needing Task Manager.
+
 ## 3.27.1 (2026-12-04)
 
 - Fixed: after the laptop slept (or screens were connected or disconnected), the text in the tab strips and the

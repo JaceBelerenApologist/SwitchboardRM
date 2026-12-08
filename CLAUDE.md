@@ -513,10 +513,10 @@ Current version: see `<Version>` in the `.csproj` (3.23.1 when this was written;
 built (`DisableUpdateCheck` policy still available for Intune-managed installs).
 
 **Open, in rough priority order:**
-- **Exit hang after "close them and exit?"** (seen from the tray, after the question is answered): the clean-up after
-  the answer stalls. Suspect: `ClosePseudoConsole` on the UI thread (it can block while a console program won't
-  finish). Plan: close pseudo-consoles off the UI thread with a time limit (then kill the process), and log each exit
-  step so a stall shows where. Not started.
+- **Exit hang (window gone, tray icon dead, Task Manager needed):** 3.27.2 closes pseudo-consoles on a background
+  thread (3 s, then `TerminateProcess`): on the UI thread the close could deadlock with the console host, whose hidden
+  window is owned by the main window. Exit steps are logged (`Closing: ...`) and a 30 s watchdog ends the process. If
+  it recurs, the last `Closing:` line in `app.log` shows the step that stuck.
 - **Background-reconnected tabs' display:** tabs reconnected while hidden are created hidden and brought up on first
   view (`ReviveHiddenTab`). If a tab still shows nothing when selected, fall back to connecting while briefly shown
   with drawing paused, then restore the tab and redraw only the strip (not the visible page).

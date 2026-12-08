@@ -172,16 +172,26 @@ internal sealed class PseudoConsole : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        // closing the pseudo-console ends the program attached to it
+        // Closing the pseudo-console ends the program attached to it, but the close waits for the console host, whose
+        // hidden window belongs to Switchboard's main window (ConptyReparentPseudoConsole). Done on the UI thread, the
+        // console host could need that thread while the thread waited for it: both waited for ever, and Switchboard
+        // hung on exit (window gone, tray icon dead). So it's closed on a background thread, and the program is ended
+        // if it's still running a few seconds later. The caller never waits.
         var hpc = Interlocked.Exchange(ref _hpc, IntPtr.Zero);
-        if (hpc != IntPtr.Zero) Close(hpc);
-        if (_process != IntPtr.Zero)
+        var process = _process;
+        Task.Run(() =>
         {
-            if (WaitForSingleObject(_process, 0) != 0) TerminateProcess(_process, 1);
-        }
-        try { _input?.Dispose(); } catch { }
-        try { _output?.Dispose(); } catch { }
-        // the wait thread may still be using the process handle; leave the two handles to process exit
+            if (hpc != IntPtr.Zero)
+            {
+                var close = Task.Run(() => Close(hpc));
+                if (!close.Wait(TimeSpan.FromSeconds(3)))
+                    Log.Write("Terminal: closing the console took more than 3 seconds; ending its program");
+            }
+            if (process != IntPtr.Zero && WaitForSingleObject(process, 0) != 0) TerminateProcess(process, 1);
+            try { _input?.Dispose(); } catch { }
+            try { _output?.Dispose(); } catch { }
+            // the wait thread may still be using the process handle; leave the two handles to process exit
+        });
     }
 
     /// <summary>The app's environment with the given changes, as Windows expects it: "NAME=value\0...\0", sorted.</summary>
