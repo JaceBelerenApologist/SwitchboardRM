@@ -11,7 +11,7 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <!-- Version: bump this for each release (PATCH = fixes, MINOR = features, MAJOR = breaking changes)
          and add a section to CHANGELOG.md. Shown on Settings > About and in the .exe's Properties > Details. -->
-    <Version>3.29.0</Version>
+    <Version>3.30.0</Version>
     <Product>Switchboard Remote Manager</Product>
     <Copyright>© 2026 Nick Morrissey</Copyright>
     <Description>Switchboard Remote Manager</Description>
@@ -92,23 +92,26 @@
   </Target>
 
   <ItemGroup>
-    <!-- AWS SDK for .NET v4. After the first successful build you can pin these to the versions restored. -->
-    <PackageReference Include="AWSSDK.EC2" Version="4.*" />
-    <PackageReference Include="AWSSDK.SimpleSystemsManagement" Version="4.*" />
-    <PackageReference Include="AWSSDK.SecurityToken" Version="4.*" />
+    <!-- AWS SDK for .NET v4, pinned to the versions of the last tested build (3.30.0). Update deliberately: change
+         the versions, build, test, release. AWSSDK.Core follows from these. -->
+    <PackageReference Include="AWSSDK.EC2" Version="4.1.8" />
+    <PackageReference Include="AWSSDK.SimpleSystemsManagement" Version="4.1.2.3" />
+    <PackageReference Include="AWSSDK.SecurityToken" Version="4.1.3.2" />
     <!-- New server: listing instance profiles and checking them for Session Manager permissions -->
-    <PackageReference Include="AWSSDK.IdentityManagement" Version="4.*" />
+    <PackageReference Include="AWSSDK.IdentityManagement" Version="4.1.5.2" />
     <!-- New server: on-demand prices for instance types and disks -->
-    <PackageReference Include="AWSSDK.Pricing" Version="4.*" />
+    <PackageReference Include="AWSSDK.Pricing" Version="4.1.0.5" />
     <!-- KMS: listing customer-managed keys for encrypting new volumes -->
-    <PackageReference Include="AWSSDK.KeyManagementService" Version="4.*" />
+    <PackageReference Include="AWSSDK.KeyManagementService" Version="4.1.1.4" />
     <!-- EC2 Serial Console: sending the one-off SSH key (SendSerialConsoleSSHPublicKey) -->
-    <PackageReference Include="AWSSDK.EC2InstanceConnect" Version="4.*" />
+    <PackageReference Include="AWSSDK.EC2InstanceConnect" Version="4.1.0.5" />
+    <!-- CloudWatch graphs and alarms on the Server window (3.30.0); 4.1.2.3 needs the same AWSSDK.Core (4.1.3) as the rest -->
+    <PackageReference Include="AWSSDK.CloudWatch" Version="4.1.2.3" />
     <!-- Only used by profiles that sign in with IAM Identity Center (SSO). -->
-    <PackageReference Include="AWSSDK.SSO" Version="4.*" />
-    <PackageReference Include="AWSSDK.SSOOIDC" Version="4.*" />
+    <PackageReference Include="AWSSDK.SSO" Version="4.1.0.6" />
+    <PackageReference Include="AWSSDK.SSOOIDC" Version="4.1.0.6" />
     <!-- the browser control that shows the SSH terminal (uses the WebView2 runtime built into Windows 10/11) -->
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.*" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
   </ItemGroup>
 
   <!-- The WebView2 package also adds its WPF control. This is a WinForms app, so drop it: it isn't used, and it

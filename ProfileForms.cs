@@ -140,6 +140,7 @@ internal sealed class MicrosoftProfileForm : ProfileFormBase
             Buttons(save, CancelButtonFor()),
         });
         Theme.Apply(this, Theme.Current.IsDark);
+        UnsavedGuard.Attach(this);   // asks before closing with unsaved edits
     }
 
     /// <summary>Sign in with what's in the form (built-in sign-in window), and list the roles the account gets.</summary>
@@ -264,6 +265,7 @@ internal sealed class SsoProfileForm : ProfileFormBase
             Buttons(save, CancelButtonFor()),
         });
         Theme.Apply(this, Theme.Current.IsDark);
+        UnsavedGuard.Attach(this);   // asks before closing with unsaved edits
     }
 
     private void Save()

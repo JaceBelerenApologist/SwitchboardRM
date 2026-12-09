@@ -12,7 +12,7 @@ namespace SwitchboardRM;
 ///   Protection: termination/stop protection, OS shutdown behaviour, detailed monitoring
 /// More pages (instance type, disks, network, images, Run Command ...) join in later versions.
 /// </summary>
-internal sealed class ServerForm : Form
+internal sealed partial class ServerForm : Form
 {
     private const int PageWidth = 620;
 
@@ -55,8 +55,8 @@ internal sealed class ServerForm : Form
     private List<TypeChoice> _types;
     private string _typesFor = "";
     // disks
-    private readonly ListView _disks = new() { Width = PageWidth, Height = 150, View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false };
-    private readonly ListView _unattached = new() { Width = PageWidth, Height = 110, View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false };
+    private readonly ThemedListView _disks = new() { Width = PageWidth, Height = 150, View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false };
+    private readonly ThemedListView _unattached = new() { Width = PageWidth, Height = 110, View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false };
     private readonly NumericUpDown _growTo = new() { Minimum = 1, Maximum = 65536, Width = 90 };
     private readonly ComboBox _growType = new() { Width = 130, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly ThemedCheckBox _extend = new() { Text = "Then extend the partition and file system inside the OS (through Systems Manager)", AutoSize = true, Checked = true, Margin = new Padding(0, 6, 0, 0) };
@@ -79,8 +79,8 @@ internal sealed class ServerForm : Form
     private readonly TextBox _imageName = new() { Width = 460 };
     private readonly TextBox _imageDescription = new() { Width = 460, PlaceholderText = "Optional" };
     private readonly ThemedCheckBox _imageReboot = new() { Text = "Reboot the server first, for a consistent image (recommended; a short outage)", AutoSize = true, Checked = true, Margin = new Padding(0, 6, 0, 0) };
-    private readonly ListView _images = new() { Width = PageWidth, Height = 130, View = View.Details, FullRowSelect = true, MultiSelect = false };
-    private readonly ListView _snapshots = new() { Width = PageWidth, Height = 150, View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false };
+    private readonly ThemedListView _images = new() { Width = PageWidth, Height = 130, View = View.Details, FullRowSelect = true, MultiSelect = false };
+    private readonly ThemedListView _snapshots = new() { Width = PageWidth, Height = 150, View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false };
     private readonly TextBox _backupOutput = Readout(PageWidth, 60);
     // run command
     private readonly ComboBox _recent = new() { Width = PageWidth, DropDownStyle = ComboBoxStyle.DropDownList };
@@ -95,6 +95,9 @@ internal sealed class ServerForm : Form
     private readonly TextBox _apps = Readout(PageWidth, 180);
     private List<string> _appList;
     private bool _patchesLoaded;
+    // inside the server
+    private InsidePage _inside;
+    private UnsavedGuard _guard;
     // what needs a running server, or a connected SSM agent: greyed out, with a note saying why, when it isn't
     private enum Need { Running, Agent }
     private readonly List<(Control Control, Need Need)> _gated = new();
@@ -119,7 +122,9 @@ internal sealed class ServerForm : Form
         StartPosition = FormStartPosition.CenterParent;
         ShowInTaskbar = false;
         MinimizeBox = false;
-        ClientSize = new Size(LogicalToDeviceUnits(880), LogicalToDeviceUnits(640));
+        // Tall enough for the list pages without scrolling, but never taller than the screen it opens on.
+        int room = Screen.FromPoint(Cursor.Position).WorkingArea.Height - LogicalToDeviceUnits(60);
+        ClientSize = new Size(LogicalToDeviceUnits(880), Math.Min(LogicalToDeviceUnits(820), Math.Max(LogicalToDeviceUnits(480), room)));
         MinimumSize = new Size(LogicalToDeviceUnits(760), LogicalToDeviceUnits(480));
 
         _shutdown.Items.AddRange(new object[] { "Stop", "Terminate" });
@@ -162,6 +167,13 @@ internal sealed class ServerForm : Form
         AddPage("Images and snapshots", BuildBackups);
         AddPage("Run command", BuildRunCommand);
         AddPage("Patches and agent", BuildPatches);
+        AddPage("Inside the server", BuildInside);
+        AddPage("Graphs and alarms", BuildGraphs);   // ServerFormGraphs.cs
+
+        var guard = UnsavedGuard.Attach(this, trackEdits: false);
+        guard.Extra = () => UnsavedPages().Select(u => u.What);
+        guard.KeepEditing = () => { var first = UnsavedPages().FirstOrDefault(); if (first.What != null) ShowPage(first.Page); };
+        _guard = guard;
 
         var close = new Button { Text = "Close", AutoSize = true, MinimumSize = new Size(96, 32), DialogResult = DialogResult.Cancel };
         CancelButton = close;
@@ -215,6 +227,7 @@ internal sealed class ServerForm : Form
     {
         ShowPageNow(index);
         UpdateShotTimer();
+        UpdateGraphTimer();
         if (index == 1 && _autoShot.Checked) await ScreenshotAsync(quiet: true);
         if (index == 4) await LoadTypesAsync();
         if (index == 5) await LoadUnattachedAsync();
@@ -222,6 +235,8 @@ internal sealed class ServerForm : Form
         if (index == 7) await LoadBackupsAsync();
         if (index == 8) FillRunTargets();
         if (index == 9) await LoadPatchesAsync();
+        if (index == 10) _inside?.PageShown();
+        if (index == GraphsPage) await LoadGraphsAsync();
     }
 
     private void ShowPageNow(int index)
@@ -304,7 +319,7 @@ internal sealed class ServerForm : Form
         terminate.Click += (_, _) =>
         {
             using var f = new TerminateForm(_profile, _region, _instanceId, _details?.Name ?? _instanceId);
-            if (f.ShowDialog(this) == DialogResult.OK && f.Terminated) { Terminated = true; Close(); }
+            if (f.ShowDialog(this) == DialogResult.OK && f.Terminated) { Terminated = true; _guard.Enabled = false; Close(); }
         };
         return Page(
             Heading("Protection", first: true), _termination, _stopProtection,
@@ -441,6 +456,55 @@ internal sealed class ServerForm : Form
             Note("From Systems Manager inventory: empty if inventory collection isn't turned on for this server."));
     }
 
+    /// <summary>
+    /// Pages whose fields differ from what AWS last reported (typed or ticked, not saved yet), with their page index.
+    /// Compared with the server's details rather than tracked keystrokes, so changing something back counts as no change.
+    /// </summary>
+    private List<(string What, int Page)> UnsavedPages()
+    {
+        var list = new List<(string, int)>();
+        if (_details == null) return list;
+        static string Lines(string s) => string.Join("\n", (s ?? "").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0));
+        string savedTags = string.Join("\n", _details.Tags.Select(t => $"{t.Key}={t.Value}"));
+        if (_name.Text.Trim() != (_details.Name ?? "").Trim() || Lines(_tags.Text) != Lines(savedTags))
+            list.Add(("Name and tags", 2));
+        if (_termination.Checked != _details.TerminationProtection || _stopProtection.Checked != _details.StopProtection ||
+            (_shutdown.SelectedIndex == 1) != (_details.ShutdownBehavior == "terminate") || _monitoring.Checked != _details.DetailedMonitoring)
+            list.Add(("Protection", 3));
+        string wantedType = (_newType.Text ?? "").Trim().Split(' ')[0];
+        if (_types != null && wantedType.Length > 0 && wantedType != _details.Type)
+            list.Add(($"Instance type ({wantedType} chosen, not changed)", 4));
+        if (SelectedInterface is { } n && _sgs.Items.Count > 0)
+        {
+            var ticked = _sgs.CheckedItems.Cast<NamedChoice>().Select(g => g.Id).ToHashSet();
+            if (!ticked.SetEquals(n.GroupIds) || _sourceDest.Checked != n.SourceDestCheck)
+                list.Add(("Network: security groups or source/destination check", 6));
+        }
+        if (_profilesLoaded && ((_iamProfile.SelectedItem as NamedChoice)?.Id ?? "") != (_details.InstanceProfile ?? ""))
+            list.Add(("Network: instance profile", 6));
+        return list;
+    }
+
+    private Control BuildInside()
+    {
+        var ctx = new InsideContext
+        {
+            Runner = new InsideRunner(_profile, _region, _instanceId, _details?.IsWindows ?? true),
+            Owner = this, Settings = _settings, Profile = _profile, Region = _region, InstanceId = _instanceId,
+            ServerName = _details?.Name is { Length: > 0 } n ? n : _instanceId, Token = _cts.Token,
+            Status = (text, accent) => Status(text, accent),
+        };
+        _inside = new InsidePage(ctx);
+        _inside.SignInChanged += ShowSignIn;
+        if (_details != null) _inside.SetPlatform(_details.IsWindows);
+        return Page(
+            NeedNote(Need.Agent),
+            Heading("Inside the server", first: true),
+            Note("What's happening inside the operating system, through the SSM agent: no Remote Desktop or SSH needed. " +
+                 "Commands run as SYSTEM (Windows) or root (Linux) and appear in the server's Run Command history."),
+            _inside);
+    }
+
     private static FlowLayoutPanel Row(params Control[] controls)
     {
         var row = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, AutoSize = true, WrapContents = false, Margin = new Padding(0) };
@@ -468,6 +532,7 @@ internal sealed class ServerForm : Form
             FillInterfaces();
             ApplyAvailability();
             ShowSignIn();
+            _inside?.SetPlatform(_details.IsWindows);
             if (_current == 4) await LoadTypesAsync();
             Status("");
         }
@@ -1352,6 +1417,7 @@ internal sealed class ServerForm : Form
             note.Visible = text.Length > 0;
             note.ForeColor = Theme.Current.AccentFore;
         }
+        _inside?.SetAvailable(Met(Need.Agent));
         UpdateShotTimer();
     }
 
@@ -1381,7 +1447,7 @@ internal sealed class ServerForm : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _cts.Dispose(); _screen.Image?.Dispose(); }
+        if (disposing) { _cts.Dispose(); _screen.Image?.Dispose(); _graphTimer.Dispose(); }
         base.Dispose(disposing);
     }
 }

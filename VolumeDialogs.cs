@@ -68,6 +68,7 @@ internal sealed class TagsForm : VolumeDialog
             Hint("Tags removed here are removed in AWS too. AWS's own tags (aws:...) aren't shown and aren't changed."),
         });
         Finish();
+        UnsavedGuard.Attach(this);   // asks before closing with unsaved edits
     }
 }
 
@@ -154,6 +155,7 @@ internal sealed class ModifyVolumeForm : VolumeDialog
         _type.SelectedIndexChanged += (_, _) => Recalc();
         Recalc();
         Finish();
+        UnsavedGuard.Attach(this);   // asks before closing with unsaved edits
     }
 
     private void Recalc()

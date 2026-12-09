@@ -177,6 +177,7 @@ internal sealed class NewServerForm : Form
         AddInterface(null);   // the primary interface
         ApplyCloneNonNetwork();
         Theme.Apply(this, Theme.Current.IsDark);
+        UnsavedGuard.Attach(this);   // asks before closing with unsaved edits
         ShowPage(0);
         _region.SelectedItem = clone?.Region ?? _region.Items[0];
         if (_region.SelectedIndex < 0) _region.SelectedIndex = 0;

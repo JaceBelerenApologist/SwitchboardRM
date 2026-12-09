@@ -385,9 +385,29 @@ internal static class Theme
                 b.FlatAppearance.MouseDownBackColor = primary ? p.AccentHover : p.Hover;
                 return;
             case ComboBox combo:
+                // Windows draws the box (and its arrow) in its own dark style; WinForms' flat style left a light
+                // arrow button and odd borders. Colours still apply to the text and the drop-down list.
                 combo.BackColor = p.Surface;
                 combo.ForeColor = p.Text;
-                combo.FlatStyle = p.IsDark ? FlatStyle.Flat : FlatStyle.Standard;
+                combo.FlatStyle = FlatStyle.Standard;
+                NativeDarkStyle(combo, "DarkMode_CFD", "Explorer");
+                return;
+            case NumericUpDown num:
+                num.BackColor = p.Surface;
+                num.ForeColor = p.Text;
+                num.BorderStyle = p.IsDark ? BorderStyle.FixedSingle : BorderStyle.Fixed3D;
+                foreach (Control part in num.Controls)
+                {
+                    part.BackColor = p.Surface;
+                    part.ForeColor = p.Text;
+                    NativeDarkStyle(part, "DarkMode_Explorer", "Explorer");   // the arrow buttons
+                }
+                return;
+            case ListBox box:   // CheckedListBox too
+                box.BackColor = p.Surface;
+                box.ForeColor = p.Text;
+                box.BorderStyle = p.IsDark ? BorderStyle.FixedSingle : BorderStyle.Fixed3D;
+                NativeDarkStyle(box, "DarkMode_Explorer", "Explorer");     // scrollbars
                 return;
             case LinkLabel link:
                 link.BackColor = p.Back;
@@ -455,8 +475,11 @@ internal static class Theme
                 tb.BorderStyle = p.IsDark ? BorderStyle.FixedSingle : BorderStyle.Fixed3D;
                 break;
             case ToolStripComboBox cb:
+                // the same look as every other drop-down (Windows's own dark style; see ApplyTo)
                 cb.BackColor = p.Surface;
-                cb.FlatStyle = p.IsDark ? FlatStyle.Flat : FlatStyle.Standard;
+                cb.ForeColor = p.Text;
+                cb.FlatStyle = FlatStyle.Standard;
+                NativeDarkStyle(cb.ComboBox, "DarkMode_CFD", "Explorer");
                 break;
             case ToolStripProgressBar pb:
                 ColorProgressBar(pb.ProgressBar);
@@ -469,6 +492,26 @@ internal static class Theme
 
     /// <summary>Style a menu that's built after the theme was applied (e.g. the column chooser).</summary>
     public static void ApplyMenu(ToolStrip menu) => ApplyStrip(menu, new ThemedRenderer(Current));
+
+    /// <summary>
+    /// Gives a native control Windows's own dark (or normal) look, now or once its window exists. The theme is read
+    /// when it's applied, so switching themes later restyles it.
+    /// </summary>
+    private static void NativeDarkStyle(Control c, string dark, string light)
+    {
+        if (c.IsHandleCreated) { try { SetWindowTheme(c.Handle, Current.IsDark ? dark : light, null); } catch { } return; }
+        // one shared handler, removed first, so applying the theme again before the window exists doesn't stack them
+        c.HandleCreated -= StyleWhenCreated;
+        c.HandleCreated += StyleWhenCreated;
+    }
+
+    private static void StyleWhenCreated(object sender, EventArgs e)
+    {
+        var c = (Control)sender;
+        c.HandleCreated -= StyleWhenCreated;
+        bool combo = c is ComboBox;
+        try { SetWindowTheme(c.Handle, Current.IsDark ? (combo ? "DarkMode_CFD" : "DarkMode_Explorer") : "Explorer", null); } catch { }
+    }
 
     /// <summary>Dark (or normal) scrollbars on a list. Uses the theme Windows Explorer uses.</summary>
     public static void StyleScrollbars(Control c)

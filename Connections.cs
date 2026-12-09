@@ -221,6 +221,7 @@ internal sealed class ConnectionForm : Form
         ActiveControl = _txtAddress;
 
         Theme.Apply(this, Theme.Current.IsDark);
+        UnsavedGuard.Attach(this);   // asks before closing with unsaved edits
     }
 
     protected override void OnHandleCreated(EventArgs e)

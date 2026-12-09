@@ -53,6 +53,8 @@ internal sealed class AddDisksForm : Form
     public static AddDisksForm Standalone(string profile, string region, AppSettings settings, SnapshotRow fromSnapshot = null) =>
         new(profile, region, settings, null, null, null, fromSnapshot);
 
+    private UnsavedGuard _guard;
+
     private AddDisksForm(string profile, string region, AppSettings settings, string zone, InstanceChoice server,
         List<KeyValuePair<string, string>> serverTags, SnapshotRow snapshot)
     {
@@ -162,6 +164,7 @@ internal sealed class AddDisksForm : Form
         }
         Recalc();
         Theme.Apply(this, Theme.Current.IsDark);
+        _guard = UnsavedGuard.Attach(this);   // asks before closing with rows not created yet
         Shown += async (_, _) => await LoadAsync();
     }
 
@@ -389,6 +392,7 @@ internal sealed class AddDisksForm : Form
         }
         _running = false;
         _done = true;
+        _guard.Reset();   // what was asked for has been created (or reported)
         _cancel.Text = "Close";
         _create.Visible = false;
         CancelButton = _cancel;

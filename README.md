@@ -65,6 +65,14 @@ can reach it, without opening the AWS console.
   extended inside Windows or Linux; add; detach); network (security groups, secondary IPs, instance profile); images
   and snapshots (create, and attach a copy of a snapshot to recover files); Run command (on several servers at once);
   patches and the Systems Manager agent (scan, install, installed applications).
+- Graphs and alarms (CloudWatch): CPU, network, disk throughput and operations, status checks, CPU credits, and memory
+  and disk space when the CloudWatch agent sends them; the alarms watching the server, with their actions turned
+  off or on for maintenance.
+- Inside the server (through the SSM agent, no Remote Desktop or SSH): sessions, services, processes, event logs
+  and log files, local users and groups (reset passwords, unlock), scheduled jobs, listening ports next to what the
+  security groups allow, firewall rules, the security group rules (view only), IP settings, routes, a connection test,
+  biggest folders and clean-up, installed software and update history, and on Windows certificates, IIS, shares,
+  open files and the domain trust.
 - **Volumes and snapshots** (AWS menu): every EBS volume and snapshot in your regions, with costs, filters and cleanup
   of unattached volumes and orphaned snapshots; create several disks at once for a server (each its own size and
   performance, encrypted with your KMS key, tagged and attached), modify, attach, detach, snapshot, copy and delete.
@@ -106,7 +114,8 @@ can reach it, without opening the AWS console.
 | Serial console | `ec2-instance-connect:SendSerialConsoleSSHPublicKey`; to turn access on for the account, `ec2:EnableSerialConsoleAccess` |
 | Start, stop, reboot, terminate | `ec2:StartInstances`, `ec2:StopInstances`, `ec2:RebootInstances`, `ec2:TerminateInstances` |
 | Server window | `ec2:Describe*`, `ec2:GetConsoleScreenshot`, `ec2:GetConsoleOutput`, `ec2:CreateTags`, `ec2:DeleteTags`, `ec2:ModifyInstanceAttribute`, `ec2:Monitor/UnmonitorInstances`, `ec2:ModifyVolume`, `ec2:CreateVolume`, `ec2:AttachVolume`, `ec2:DetachVolume`, `ec2:ModifyNetworkInterfaceAttribute`, `ec2:Assign/UnassignPrivateIpAddresses`, `ec2:Associate/Replace/DisassociateIamInstanceProfile`, `ec2:CreateImage`, `ec2:CreateSnapshots`, `iam:PassRole` |
-| Run command, patches, inventory | `ssm:SendCommand`, `ssm:GetCommandInvocation`, `ssm:DescribeInstancePatchStates`, `ssm:DescribeInstancePatches`, `ssm:ListInventoryEntries` |
+| Run command, patches, inventory, Inside the server | `ssm:SendCommand` (also the `AWS-UpdateSSMAgent` document), `ssm:GetCommandInvocation`, `ec2:DescribeSecurityGroups` and `ec2:DescribeManagedPrefixLists` (security group rules), `ssm:DescribeInstancePatchStates`, `ssm:DescribeInstancePatches`, `ssm:ListInventoryEntries` |
+| Graphs and alarms | `cloudwatch:GetMetricData`, `cloudwatch:ListMetrics`, `cloudwatch:DescribeAlarms`; to turn alarm actions off/on, `cloudwatch:DisableAlarmActions` and `cloudwatch:EnableAlarmActions` |
 | Volumes and snapshots | `ec2:DescribeVolumes`, `ec2:DescribeSnapshots`, `ec2:DescribeImages`, `ec2:CreateVolume`, `ec2:AttachVolume`, `ec2:DetachVolume`, `ec2:ModifyVolume`, `ec2:CreateSnapshot`, `ec2:CopySnapshot`, `ec2:DeleteVolume`, `ec2:DeleteSnapshot`, `ec2:CreateTags`, `ec2:DeleteTags`, `ec2:GetEbsDefaultKmsKeyId`, `kms:ListAliases` and `kms:DescribeKey` (to list keys), and use of the key for EBS (`kms:CreateGrant`, `kms:GenerateDataKeyWithoutPlaintext`, `kms:Decrypt`) |
 | New server | `ec2:RunInstances`, `ec2:Describe*`, `ssm:GetParameters*` (AWS's public image list), `iam:ListInstanceProfiles`, `iam:ListAttachedRolePolicies`, `iam:PassRole`, `pricing:GetProducts` (prices; optional) |
 

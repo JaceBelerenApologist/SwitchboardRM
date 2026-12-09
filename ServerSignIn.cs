@@ -131,6 +131,7 @@ internal sealed class ServerSignInForm : Form
         _save.CheckedChanged += (_, _) => _password.Enabled = _useOwn.Checked && _save.Checked;
         ok.Click += (_, _) => Save();
         Theme.Apply(this, Theme.Current.IsDark);
+        UnsavedGuard.Attach(this);   // asks before closing with unsaved edits
         UpdateEnabled();
     }
 

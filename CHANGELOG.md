@@ -3,6 +3,75 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.30.0 (2026-12-09)
+
+- New page in the Server window: **Inside the server**. It shows what's happening inside the operating system without
+  Remote Desktop or SSH. Everything goes through the SSM agent (Run Command), so it needs the agent online. Commands
+  run as SYSTEM (Windows) or root (Linux) and appear in the server's Run Command history. Sections:
+  - At a glance: uptime, last boot, pending restart (and why), CPU and memory, disks, domain, the server's clock
+    against this PC's, the time zone, and the SSM and CloudWatch agents. Restart with a message and a delay, cancel a pending restart,
+    update the SSM agent.
+  - Sessions: who's signed in, disconnected sessions included. Sign out, disconnect, send a message.
+  - Services: filter to running, stopped, or "automatic but not running" (Linux: failed, "enabled but not running").
+    Start, stop, restart, change the startup type (Linux: enable, disable, show status).
+  - Processes: CPU (measured over a second), memory, user, path and command line. End a process.
+  - Logs: the event logs (or the system journal) by level, period and text; the last lines of any log file.
+  - Users: local users with enabled, locked, last sign-in and group membership. Reset a password (sent encrypted
+    with a one-off key made on the server, so it never appears in the Run Command history; on Windows it can become
+    the server's sign-in), unlock, enable or disable, add to or remove from Administrators or Remote Desktop Users
+    (Linux: the sudo group), create a user. Windows also lists the members of Administrators and Remote Desktop
+    Users; Linux shows a user's SSH keys.
+  - Scheduled jobs: Task Scheduler (Windows's own tasks optional) or systemd timers and cron. Run, end, enable,
+    disable.
+  - Network:
+    - Listening ports, with what the security groups let in on each one. "Anyone (internet)" is highlighted.
+    - Active connections.
+    - The firewall: Windows rules can be turned on or off.
+    - The security group rules, view only. Read from AWS, so this works even without the agent. Red marks a risky
+      port, or everything, open to the whole internet.
+    - IP settings, routes, the hosts file, and a connection test (DNS, then TCP port or ping) from the server.
+  - Disk space: the biggest folders (double-click to go inside). Clean-up measures temp files, the Windows Update
+    cache, recycle bins, crash dumps, error reports, IIS logs and the component store (Linux: package caches, old
+    journal, old kernels, /tmp, rotated logs), then deletes only what you choose.
+  - Software: installed programs, roles and features, Windows Update history (Linux: installed packages).
+  - Windows extras: certificates with days left (amber within 30 days, red when expired); IIS sites and app pools
+    (start, stop, recycle); shares; files open on the shares (close them); and a check of the domain trust.
+- New page in the Server window: **Graphs and alarms** (CloudWatch). It works whether the server is running or not,
+  and doesn't need the SSM agent.
+  - Graphs for the last hour, 6 hours, 24 hours, 3 days, 7 days or 30 days: CPU (average and highest), network
+    (Mbit/s), disk throughput (MB/s) and operations per second, status check failures, and the CPU credit balance on
+    t-family servers. If the CloudWatch agent sends them, memory in use and disk space used per drive or mount too.
+  - Hover over a graph to see the values at that moment, on every graph at once. Right-click a graph to copy its data
+    (CSV). Gaps in the data show as gaps, not as straight lines across. Refresh every minute is optional.
+  - The alarms that watch the server: state (in alarm, OK, not enough data), condition, and why it's in its state.
+    Their thresholds show as dashed lines on the matching graph (red while in alarm). Actions can be turned off
+    for maintenance (the alarm keeps changing state but doesn't notify or act) and back on.
+- The AWS SDK and WebView2 libraries are pinned to the exact versions this release was tested with. Builds used to
+  take the newest version available at build time, so a release could contain library code that was never tested.
+  Updates are now made on purpose and tested before release.
+- Long results are compressed and fetched in parts, so big lists (every process, every firewall rule) aren't cut off
+  at Run Command's output limit.
+- The Server window opens taller (up to the height of the screen), so lists and pages have more room.
+- Fixed: lists, drop-downs, number boxes and list boxes in the Server window (and other windows) didn't follow the
+  dark theme: list headers stayed light, and drop-downs had a light arrow button and odd borders. The Server window's
+  lists are now the app's own themed list (as in the main window), and Windows draws drop-downs, number boxes and
+  list boxes in its own dark style. The toolbar's AWS profile drop-down now uses the same style: it went through a
+  separate (older) path for toolbar items, which is why the two looked different.
+- Fixed: on Inside the server, options that wrapped onto a second row sat directly on the first row's drop-downs,
+  hiding their bottom border (they looked cramped and three-sided), and the row above each list (Filter and Show) was
+  sized a pixel short, before its drop-down reached its final height. Rows now have a gap and are measured once the
+  drop-downs are themed; the lists no longer show a
+  sideways scrollbar for a pixel or two.
+- Windows now ask before closing with changes that haven't been saved ("Close without saving?" / "Keep editing"):
+  - the Server window: Name and tags, Protection, an instance type chosen but not changed, and Network (security
+    groups, source/destination check, instance profile). It compares the pages with what AWS last reported, so
+    changing something back counts as no change, and Keep editing shows the page with the change;
+  - the connection editor, the Microsoft and SSO profile forms, Sign-in for this server, the New server wizard, Add
+    disks (until the disks are created), and the Volumes window's Name and tags and Modify dialogs;
+  - Settings, only for a password typed on the RDP credentials page and not saved (everything else in Settings is saved
+    as it changes).
+  Only changes you make count, not values the window fills in itself. Saving or OK never asks, and neither does
+  Windows shutting down.
 ## 3.29.0 (2026-12-09)
 
 - Sign-in per server: an AWS server can sign in as a user of its own instead of the default from Settings > RDP

@@ -101,6 +101,8 @@ internal sealed class SettingsForm : Form
     private readonly string _profileInUse;
     private readonly bool _awsSessionsOpen;
 
+    private UnsavedGuard _guard;
+
     public SettingsForm(AppSettings settings, string profile, IEnumerable<string> profiles, Action appearanceChanged, Page start,
         bool awsSessionsOpen = false)
     {
@@ -157,6 +159,13 @@ internal sealed class SettingsForm : Form
         ApplyTheme();
         _nav.SelectedIndex = (int)start;
         LoadCredentials();
+
+        // everything else here is saved as it changes; only a password typed but not saved yet would be lost
+        _guard = UnsavedGuard.Attach(this, trackEdits: false);
+        _guard.Extra = () => _txtCredPass.Text.Length > 0
+            ? new[] { $"RDP credentials: the password typed for {(_txtCredUser.Text.Trim().Length > 0 ? _txtCredUser.Text.Trim() : "a user")} (not saved with Save password)" }
+            : Array.Empty<string>();
+        _guard.KeepEditing = () => _nav.SelectedIndex = (int)Page.Credentials;
     }
 
     public void ApplyTheme()

@@ -387,15 +387,21 @@ internal static class ServerAdmin
     /// Run a script on the server through Systems Manager Run Command and wait for it. Returns its output; throws with
     /// the output if it fails. Needs the server running and managed by Systems Manager.
     /// </summary>
-    public static async Task<string> RunScriptAsync(string profile, string region, string instanceId, bool windows, string script,
-        CancellationToken ct, int timeoutSeconds = 600)
+    public static Task<string> RunScriptAsync(string profile, string region, string instanceId, bool windows, string script,
+        CancellationToken ct, int timeoutSeconds = 600) =>
+        RunDocumentAsync(profile, region, instanceId, windows ? "AWS-RunPowerShellScript" : "AWS-RunShellScript",
+            new Dictionary<string, List<string>> { ["commands"] = new List<string> { script } }, ct, timeoutSeconds);
+
+    /// <summary>Run any Systems Manager command document on the server and wait for it (output, or throws like RunScriptAsync).</summary>
+    public static async Task<string> RunDocumentAsync(string profile, string region, string instanceId, string document,
+        Dictionary<string, List<string>> parameters, CancellationToken ct, int timeoutSeconds = 600)
     {
         using var ssm = new Amazon.SimpleSystemsManagement.AmazonSimpleSystemsManagementClient(Aws.Credentials(profile), Aws.Region(region));
         var sent = await ssm.SendCommandAsync(new Amazon.SimpleSystemsManagement.Model.SendCommandRequest
         {
-            DocumentName = windows ? "AWS-RunPowerShellScript" : "AWS-RunShellScript",
+            DocumentName = document,
             InstanceIds = new List<string> { instanceId },
-            Parameters = new Dictionary<string, List<string>> { ["commands"] = new List<string> { script } },
+            Parameters = parameters ?? new Dictionary<string, List<string>>(),
             TimeoutSeconds = timeoutSeconds,
             Comment = "Switchboard Remote Manager",
         }, ct);
