@@ -30,6 +30,12 @@ internal sealed class TerminalHost : UserControl
     public string EndedAction = "reconnect";
     private string _pendingCommand;
     private int _cols = 120, _rows = 30;
+    /// <summary>
+    /// A fixed screen size (columns, rows) instead of fitting the tab: for the serial console, whose far end has no way
+    /// to learn the size and draws on an 80 x 24 screen with absolute cursor moves. Set before StartAsync.
+    /// </summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public (int Cols, int Rows)? FixedSize { get; init; }
     private bool _ready;
     private string _fontsSent;   // the fonts-folder family already given to this page
     private bool _ended;
@@ -165,6 +171,11 @@ internal sealed class TerminalHost : UserControl
                 case "ready":
                     _cols = m.GetProperty("cols").GetInt32();
                     _rows = m.GetProperty("rows").GetInt32();
+                    if (FixedSize is { } fixedSize)
+                    {
+                        (_cols, _rows) = fixedSize;
+                        _web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { t = "fixed", cols = _cols, rows = _rows }));
+                    }
                     _ready = true;
                     lock (_gate)
                     {
@@ -175,6 +186,7 @@ internal sealed class TerminalHost : UserControl
                     break;
 
                 case "size":
+                    if (FixedSize != null) break;   // the page keeps it fixed; nothing for the console to follow
                     _cols = m.GetProperty("cols").GetInt32();
                     _rows = m.GetProperty("rows").GetInt32();
                     _pty?.Resize(_cols, _rows);

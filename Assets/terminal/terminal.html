@@ -32,8 +32,20 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #1c1c21; }
   term.open(box);
 
   let cols = 0, rows = 0;
+  // a fixed screen (serial console: the far end draws on 80 x 24 with absolute cursor moves, so the terminal must be
+  // exactly that size); the font shrinks only if the tab is too small to show all of it
+  let fixed = null, baseSize = term.options.fontSize;
+  function fitFixed() {
+    if (term.options.fontSize !== baseSize) term.options.fontSize = baseSize;
+    term.resize(fixed.cols, fixed.rows);
+    const d = fit.proposeDimensions();
+    if (d && (d.cols < fixed.cols || d.rows < fixed.rows)) {
+      const size = Math.max(6, Math.floor(baseSize * Math.min(d.cols / fixed.cols, d.rows / fixed.rows)));
+      if (term.options.fontSize !== size) term.options.fontSize = size;
+    }
+  }
   function refit() {
-    try { fit.fit(); } catch (e) { }
+    try { if (fixed) fitFixed(); else fit.fit(); } catch (e) { }
     if (term.cols !== cols || term.rows !== rows) {
       cols = term.cols; rows = term.rows;
       host.postMessage({ t: 'size', cols: cols, rows: rows });
@@ -101,9 +113,10 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #1c1c21; }
     if (m.t === 'theme') {
       term.options.theme = m.theme;
       document.body.style.background = m.theme.background;
-      if (m.font) { term.options.fontFamily = m.font.family; term.options.fontSize = m.font.size; refit(); }
+      if (m.font) { term.options.fontFamily = m.font.family; term.options.fontSize = baseSize = m.font.size; refit(); }
     }
     else if (m.t === 'focus') term.focus();
+    else if (m.t === 'fixed') { fixed = { cols: m.cols, rows: m.rows }; refit(); }
     else if (m.t === 'fonts') loadFonts(m.fonts);
   });
 

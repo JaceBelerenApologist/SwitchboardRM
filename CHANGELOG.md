@@ -3,6 +3,14 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.28.1 (2026-12-09)
+
+- Fixed: the serial console wrote all over the screen on Windows servers (a SAC cmd channel's prompt appeared in the
+  middle of earlier output, lines half overwritten). Cause: a serial line has no way to tell the server the window's
+  size, so SAC draws on a fixed 80 x 24 screen and moves the cursor to exact positions on it, while the tab's terminal
+  was the size of the tab. Serial console tabs are now exactly 80 x 24; the text gets smaller only if the tab is too
+  small to show all of it.
+
 ## 3.28.0 (2026-12-08)
 
 - Serial console: right-click an EC2 server (or Server menu) > Serial console opens the server's serial port in a

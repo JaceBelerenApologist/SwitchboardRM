@@ -3382,7 +3382,8 @@ internal sealed class MainForm : Form
 
         var page = new TabPage(SerialTitle(inst, ""))
             { BackColor = Theme.Current.Back, Tag = ThemedTabControl.BadgeTag(SerialBadge) };
-        var term = new TerminalHost { Dock = DockStyle.Fill };
+        // a serial line can't carry the screen size: SAC (and a Linux getty) draw on 80 x 24, so the terminal is exactly that
+        var term = new TerminalHost { Dock = DockStyle.Fill, FixedSize = (80, 24) };
         term.AppShortcut += key => OnAppShortcut(key, _sessions.FirstOrDefault(x => x.Term == term));
         term.CloseRequested += () => BeginInvoke(() =>
         {
