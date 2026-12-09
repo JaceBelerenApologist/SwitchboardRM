@@ -624,7 +624,8 @@ internal sealed class SettingsForm : Form
 
     private void LoadCredentials(string select = null)
     {
-        var saved = CredentialStore.ListUsers();
+        // a server's own sign-in (ServerSignIn) is changed from that server, not here
+        var saved = CredentialStore.ListUsers().Where(u => !u.StartsWith(ServerSignIn.KeyPrefix, StringComparison.OrdinalIgnoreCase)).ToList();
         var users = saved.ToList();
         if (DefaultUser.Length > 0 && !users.Contains(DefaultUser, StringComparer.OrdinalIgnoreCase))
             users.Insert(0, DefaultUser);

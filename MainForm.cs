@@ -171,6 +171,10 @@ internal sealed class MainForm : Form
     private readonly ToolStripMenuItem _miConnectRdp = new("Connect with Remote Desktop");
     private readonly ToolStripMenuItem _miConnectVnc = new("Connect with VNC");
     private readonly ToolStripMenuItem _miConnectAs = new("Connect &as ...");
+    private readonly ToolStripMenuItem _miSignIn = new("Sign-in for this server ...")
+    { ToolTipText = "Sign in to this server as a user of its own instead of the default (e.g. a local account on a server that isn't on the domain)" };
+    private readonly ToolStripMenuItem _miWinPassword = new("Get Windows password ...")
+    { ToolTipText = "Decrypt the Administrator password with the server's key pair (.pem), as the AWS console does" };
     private readonly ToolStripMenuItem _miSerial = new("Serial console")
     { ToolTipText = "The server's serial port, through AWS rather than Session Manager: works when the network, agent, RDP or SSH don't (Windows: the SAC> prompt)" };
     private readonly ToolStripMenuItem _smSerial = new("Seria&l console")
@@ -565,7 +569,7 @@ internal sealed class MainForm : Form
         _list.SelectedIndexChanged += (_, _) => UpdateActionStates();
         _listMenu.Items.AddRange(new ToolStripItem[]
         {
-            _miConnect, _miConnectSsh, _miConnectRdp, _miConnectVnc, _miConnectAs, _miSerial,
+            _miConnect, _miConnectSsh, _miConnectRdp, _miConnectVnc, _miConnectAs, _miSerial, _miSignIn, _miWinPassword,
             new ToolStripSeparator(),
             _miStart, _miStop, _miReboot,
             new ToolStripSeparator(),
@@ -580,6 +584,8 @@ internal sealed class MainForm : Form
         });
         _miClone.Click += async (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } src) await OpenNewServerAsync(src); };
         _miConnectAs.Click += async (_, _) => { if (Selected() is { } target) await ConnectAsAsync(target); };
+        _miSignIn.Click += (_, _) => { if (Selected() is { IsSaved: false } target) EditServerSignIn(target); };
+        _miWinPassword.Click += (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) GetWindowsPassword(target); };
         _miManage.Click += async (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) await ManageServerAsync(target); };
         _miForward.Click += async (_, _) => { if (Selected() is { IsSaved: false } target) await StartPortForwardAsync(target); };
         _miTerminate.Click += async (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) await TerminateServerAsync(target); };
@@ -602,6 +608,8 @@ internal sealed class MainForm : Form
             _miClone.Visible = _miManage.Visible = _miTerminate.Visible = _miSerial.Visible =
                 Selected() is { IsEc2: true, IsSaved: false };   // EC2 servers only
             _miForward.Visible = Selected() is { IsSaved: false, Managed: true };   // through Session Manager
+            _miSignIn.Visible = Selected() is { IsSaved: false };   // saved connections have their own user (Edit)
+            _miWinPassword.Visible = Selected() is { IsEc2: true, IsSaved: false } w && IsWindows(w);   // key pair passwords: Windows only
         };
         _list.ContextMenuStrip = _listMenu;
         _list.CellColor = (item, column) =>
@@ -1512,6 +1520,30 @@ internal sealed class MainForm : Form
         _ => "its SSM agent isn't connected." + (inst.IsEc2 && inst.State == "running" ? " The serial console still works." : ""),
     };
 
+    private static bool IsWindows(Instance i) => i.Platform == "Windows";
+
+    /// <summary>Who an AWS server signs in as without a sign-in of its own (the default, as the dialog shows it).</summary>
+    private string DefaultSignInUser(Instance i) => IsWindows(i)
+        ? (_settings.Username ?? "").Trim()
+        : string.IsNullOrWhiteSpace(_settings.SshUser) ? GuessSshUser(i) : _settings.SshUser.Trim();
+
+    /// <summary>Right-click > Sign-in for this server: the default, or a user (and password) of its own.</summary>
+    private void EditServerSignIn(Instance inst)
+    {
+        using var f = new ServerSignInForm(inst.Name, inst.Id, IsWindows(inst), _settings, DefaultSignInUser(inst));
+        if (f.ShowDialog(this) != DialogResult.OK) return;
+        string who = ServerSignIn.User(_settings, inst.Id);
+        SetStatus(who == null ? $"{inst.Name} uses the default sign-in again." : $"{inst.Name} now signs in as {who}. Tabs already open keep their sign-in until they reconnect.");
+    }
+
+    /// <summary>Right-click > Get Windows password: decrypt the EC2 Administrator password with a key pasted or picked each time.</summary>
+    private void GetWindowsPassword(Instance inst)
+    {
+        using var f = new WindowsPasswordForm(Profile, inst.Region, inst.Id, inst.Name, _settings);
+        f.ShowDialog(this);
+        if (f.SignInChanged) SetStatus($"{inst.Name} now signs in as .\\Administrator. Tabs already open keep their sign-in until they reconnect.");
+    }
+
     private async Task ConnectAsAsync(Instance inst)
     {
         if (!inst.IsSaved && !inst.Online && !(inst.IsEc2 && inst.State == "stopped"))
@@ -1520,14 +1552,26 @@ internal sealed class MainForm : Form
             return;
         }
         var protocol = DefaultProtocol(inst);
-        using var f = new ConnectAsForm(inst.Name, protocol == Protocol.Rdp, _settings.RecentConnectAs);
+        using var f = new ConnectAsForm(inst.Name, protocol == Protocol.Rdp, _settings.RecentConnectAs, offerRemember: !inst.IsSaved);
         if (f.ShowDialog(this) != DialogResult.OK) return;
 
         _settings.RecentConnectAs.RemoveAll(u => u.Equals(f.User, StringComparison.OrdinalIgnoreCase));
         _settings.RecentConnectAs.Insert(0, f.User);
         if (_settings.RecentConnectAs.Count > 10) _settings.RecentConnectAs.RemoveRange(10, _settings.RecentConnectAs.Count - 10);
         _settings.Save();
-        if (f.SavePassword && f.Password.Length > 0)
+        if (f.Remember)
+        {
+            // the server's own sign-in from now on; a password to save is saved for this server, not by user name
+            try
+            {
+                bool sameUser = string.Equals(ServerSignIn.User(_settings, inst.Id), f.User, StringComparison.OrdinalIgnoreCase);
+                ServerSignIn.Set(_settings, inst.Id, f.User,
+                    f.SavePassword && f.Password.Length > 0 ? f.Password : sameUser ? null : "");
+                SetStatus($"{inst.Name} now signs in as {f.User} (right-click > Sign-in for this server to change it).");
+            }
+            catch (Exception ex) { Log.Write("Could not save the server's sign-in: " + ex.Message); SetStatus("The sign-in couldn't be saved: " + ex.Message); }
+        }
+        else if (f.SavePassword && f.Password.Length > 0)
         {
             try { CredentialStore.Save(f.User, f.Password); }
             catch (Exception ex) { Log.Write("Could not save password: " + ex.Message); SetStatus("The password couldn't be saved: " + ex.Message); }
@@ -2919,6 +2963,7 @@ internal sealed class MainForm : Form
     {
         foreach (var s in _sessions.Where(x => x.Inst.Id == inst.Id).ToList()) CloseSession(s);
         foreach (var fw in _forwards.Where(x => x.Server.Id == inst.Id).ToList()) StopForward(fw);
+        ServerSignIn.Clear(_settings, inst.Id);   // its own sign-in and saved password go with it
         SetStatus($"{inst.Name} is being terminated.");
     }
 
@@ -3344,7 +3389,8 @@ internal sealed class MainForm : Form
         }
         else
         {
-            user = string.IsNullOrWhiteSpace(_settings.SshUser) ? GuessSshUser(inst) : _settings.SshUser.Trim();
+            user = ServerSignIn.User(_settings, inst.Id)
+                   ?? (string.IsNullOrWhiteSpace(_settings.SshUser) ? GuessSshUser(inst) : _settings.SshUser.Trim());
             host = "127.0.0.1";
             port = tunnel.Port;
             // remember the server's host key by instance ID, not by the tunnel's random local port
@@ -3533,11 +3579,20 @@ internal sealed class MainForm : Form
         string password = s.Inst.Saved != null && _adHocPasswords.TryGetValue(s.Inst.Saved.Id, out var oneOff)
             ? oneOff                                  // typed for a one-off connection, never stored
             : CredentialStore.Read(user) ?? "";
+        if (!s.Inst.IsSaved && ServerSignIn.User(_settings, s.Inst.Id) is { } own)
+        {
+            // this server's own sign-in (ServerSignIn): its password is saved for the server, not by user name
+            user = own;
+            password = ServerSignIn.Password(s.Inst.Id) ?? "";
+        }
         if (s.AsUser != null)
         {
             // Connect as: the user given for this tab; its typed password, else the one saved for that user, else RDP asks
             user = s.AsUser;
-            password = s.AsPassword.Length > 0 ? s.AsPassword : CredentialStore.Read(user) ?? "";
+            password = s.AsPassword.Length > 0 ? s.AsPassword
+                : !s.Inst.IsSaved && string.Equals(ServerSignIn.User(_settings, s.Inst.Id), user, StringComparison.OrdinalIgnoreCase)
+                    ? ServerSignIn.Password(s.Inst.Id) ?? CredentialStore.Read(user) ?? ""   // this server's own sign-in
+                    : CredentialStore.Read(user) ?? "";
         }
         bool direct = s.Inst.IsSaved;
         string server = direct ? s.Inst.Saved.Host : "localhost";
@@ -4951,6 +5006,7 @@ internal sealed class MainForm : Form
         if (!string.IsNullOrEmpty(i.Ip)) tip.Rows.Add((i.IsEc2 ? "Private IP" : "IP address", i.Ip, null));
         if (!string.IsNullOrEmpty(i.PublicIp)) tip.Rows.Add(("Public IP", i.PublicIp, null));
         if (!string.IsNullOrEmpty(i.Region)) tip.Rows.Add(("Region", i.Region, null));
+        tip.Rows.Add(("Signs in as", ServerSignIn.Describe(_settings, i.Id, IsWindows(i), DefaultSignInUser(i)), null));
         tip.Rows.Add(("EC2 state", i.State.Length > 0 ? i.State : "n/a", StatusColor(i.State)));
         tip.Rows.Add(("Systems Manager", i.Managed ? i.Ping : "not managed", StatusColor(i.Managed ? i.Ping : "not managed")));
         foreach (var pair in i.Tags.Split("; ", StringSplitOptions.RemoveEmptyEntries))

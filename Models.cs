@@ -109,6 +109,8 @@ internal sealed class AppSettings
     public int AutoRefreshMinutes { get; set; } = 5;
     /// <summary>The KMS key last used for new disks, per region ("" = AWS managed); offered first next time.</summary>
     public Dictionary<string, string> LastKmsKeys { get; set; } = new();
+    /// <summary>Per-server sign-in (ServerSignIn): instance ID -> the user to sign in as instead of the default.</summary>
+    public Dictionary<string, string> ServerUsers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool WindowsOnly { get; set; } = true;
     public bool DarkMode { get; set; }   // from before ThemeMode; still kept in step for older versions
 

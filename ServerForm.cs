@@ -31,6 +31,8 @@ internal sealed class ServerForm : Form
 
     // overview
     private readonly TextBox _overview = Readout(PageWidth, 470);
+    private readonly Label _signIn = new() { AutoSize = true, UseMnemonic = false, MaximumSize = new Size(PageWidth, 0) };
+    private readonly Button _getPassword = new() { Text = "Get Windows password ...", AutoSize = true, MinimumSize = new Size(96, 30), Margin = new Padding(0, 6, 0, 0) };
     // screen and log
     private readonly PictureBox _screen = new() { Width = PageWidth, Height = 360, SizeMode = PictureBoxSizeMode.Zoom, BorderStyle = BorderStyle.FixedSingle };
     private readonly TextBox _log = Readout(PageWidth, 300);
@@ -248,7 +250,19 @@ internal sealed class ServerForm : Form
     {
         var refresh = new Button { Text = "Refresh", AutoSize = true, MinimumSize = new Size(96, 30), Margin = new Padding(0, 10, 0, 0) };
         refresh.Click += async (_, _) => await LoadDetailsAsync();
-        return Page(Heading("Overview", first: true), _overview, refresh);
+        var signIn = new Button { Text = "Change ...", AutoSize = true, MinimumSize = new Size(96, 30), Margin = new Padding(0, 6, 0, 0) };
+        signIn.Click += (_, _) => EditSignIn();
+        _getPassword.Click += (_, _) => GetWindowsPassword();
+        var signInButtons = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, AutoSize = true, Margin = new Padding(0) };
+        signIn.Margin = new Padding(0, 6, 8, 0);
+        signInButtons.Controls.AddRange(new Control[] { signIn, _getPassword });
+        ShowSignIn();
+        return Page(Heading("Overview", first: true), _overview, refresh,
+            Heading("Sign-in"), _signIn,
+            Note("Who Remote Desktop (Windows) or SSH (Linux) signs in as on this server, if not the default: for example a " +
+                 "local account on a server that isn't on the domain. Get Windows password decrypts the Administrator " +
+                 "password with the server's key pair, as the AWS console does."),
+            signInButtons);
     }
 
     private Control BuildScreenAndLog()
@@ -453,6 +467,7 @@ internal sealed class ServerForm : Form
             UpdateTypeDiff();
             FillInterfaces();
             ApplyAvailability();
+            ShowSignIn();
             if (_current == 4) await LoadTypesAsync();
             Status("");
         }
@@ -1251,6 +1266,30 @@ internal sealed class ServerForm : Form
     }
 
     // ------------------------------------------------------------------ helpers
+
+    // ------------------------------------------------------------------ sign-in for this server
+
+    private bool SignInWindows => _details?.IsWindows ?? true;
+    private string DefaultSignIn => SignInWindows ? _settings.Username : _settings.SshUser;
+
+    private void ShowSignIn()
+    {
+        _signIn.Text = "Signs in as " + ServerSignIn.Describe(_settings, _instanceId, SignInWindows, DefaultSignIn) + ".";
+        _getPassword.Visible = SignInWindows;   // only Windows servers have an EC2-generated password
+    }
+
+    private void GetWindowsPassword()
+    {
+        using var f = new WindowsPasswordForm(_profile, _region, _instanceId, _details?.Name is { Length: > 0 } n ? n : _instanceId, _settings);
+        f.ShowDialog(this);
+        if (f.SignInChanged) ShowSignIn();
+    }
+
+    private void EditSignIn()
+    {
+        using var f = new ServerSignInForm(_details?.Name is { Length: > 0 } n ? n : _instanceId, _instanceId, SignInWindows, _settings, DefaultSignIn);
+        if (f.ShowDialog(this) == DialogResult.OK) { ShowSignIn(); Status("Saved. Tabs already open keep their sign-in until they reconnect."); }
+    }
 
     // ------------------------------------------------------------------ what's possible in the server's state
 

@@ -14,15 +14,20 @@ internal sealed class ConnectAsForm : Form
     private readonly TextBox _password = new() { Width = 340, UseSystemPasswordChar = true };
     private readonly ThemedCheckBox _save = new() { Text = "Save the password in Windows Credential Manager", AutoSize = true, Margin = new Padding(0, 8, 0, 0) };
     private readonly Label _error = new() { AutoSize = true, UseMnemonic = false, Tag = "accent", MaximumSize = new Size(340, 0), Margin = new Padding(0, 8, 0, 0) };
-    private readonly bool _rdp;
+    private readonly ThemedCheckBox _remember = new() { Text = "Remember for this server (always sign in to it as this user)", AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
+    private readonly bool _rdp, _offerRemember;
 
     public string User => _user.Text.Trim();
     public string Password => _rdp ? _password.Text : "";
     public bool SavePassword => _rdp && _save.Checked;
+    /// <summary>Make this user the server's own sign-in (ServerSignIn); a saved password is then saved for the server.</summary>
+    public bool Remember => _offerRemember && _remember.Checked;
 
-    public ConnectAsForm(string serverName, bool remoteDesktop, IEnumerable<string> recentUsers)
+    /// <param name="offerRemember">AWS servers: offer "Remember for this server" (saved connections have Edit for that).</param>
+    public ConnectAsForm(string serverName, bool remoteDesktop, IEnumerable<string> recentUsers, bool offerRemember = false)
     {
         _rdp = remoteDesktop;
+        _offerRemember = offerRemember;
         Text = $"Connect to {serverName} as";
         if (AppIcon.Icon != null) Icon = AppIcon.Icon;
         Font = new Font("Segoe UI", 9.5F);
@@ -53,6 +58,7 @@ internal sealed class ConnectAsForm : Form
         {
             body.Controls.Add(Muted("The password or key is asked for in the terminal, as usual."));
         }
+        if (offerRemember) body.Controls.Add(_remember);
         body.Controls.Add(_error);
 
         var connect = new Button { Text = "Connect", Tag = "primary", AutoSize = true, MinimumSize = new Size(100, 32), Margin = new Padding(0, 0, 8, 0) };

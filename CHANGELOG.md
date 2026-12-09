@@ -3,6 +3,28 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.29.0 (2026-12-09)
+
+- Sign-in per server: an AWS server can sign in as a user of its own instead of the default from Settings > RDP
+  credentials. Useful for a server that isn't on the domain, where the default (domain) account can't sign in. Set it
+  from:
+  - right-click the server > Sign-in for this server, a choice between the default and an account of its own;
+  - Connect as > Remember for this server, which sets it the first time you connect;
+  - the Server window's Overview page > Sign-in > Change.
+- On a Windows server it's the Remote Desktop user (for a local account: `.\Administrator` or `SERVER\user`) and,
+  optionally, its password. On a Linux server it's the SSH login name.
+- The password is saved in Windows Credential Manager for that server only. Local accounts often share a name
+  (Administrator) but not a password, so two servers never overwrite each other's.
+- It's used for every connection to the server, including automatic reconnects and tabs restored at start-up, and the
+  server's tooltip shows "Signs in as ...". Every AWS server's tooltip now says who it signs in as, the default
+  account marked "(default)". It's included in export and import (the password in the encrypted part),
+  and removed when the server is terminated from Switchboard.
+- Get Windows password: right-click a Windows EC2 server (or the Server window's Overview > Sign-in) to get its
+  Administrator password, as the AWS console does. Paste the key pair's private key or choose its `.pem` file. The
+  password is decrypted on this PC; the key is never sent to AWS, saved or remembered, so you give it each time.
+  Copy the password, or use it for the server's sign-in in one click. It's the password Windows set at first start: if
+  someone has changed it since, AWS still returns the original. Needs `ec2:GetPasswordData`.
+
 ## 3.28.1 (2026-12-09)
 
 - Fixed: the serial console wrote all over the screen on Windows servers (a SAC cmd channel's prompt appeared in the

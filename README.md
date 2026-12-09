@@ -31,7 +31,9 @@ can reach it, without opening the AWS console.
 - **Export and import** settings, saved connections, AWS profiles (never AWS keys), open tabs and, optionally, saved
   passwords (encrypted with a password you choose) as one `.sbexport` file: File > Export / Import settings and
   connections.
-- **Connect as**: another user for one connection, in a tab of its own.
+- **Connect as**: another user for one connection, in a tab of its own (tick *Remember for this server* to keep it).
+- **Sign-in per server**: right-click an AWS server > *Sign-in for this server* (or the Server window's Overview) to sign in to it as a user of its own instead of the default, e.g. `.\Administrator` on a server that isn't on the domain. Windows: Remote Desktop user and password (saved for that server only); Linux: the SSH user.
+- **Get Windows password**: right-click a Windows EC2 server (or the Server window's Overview) to decrypt its Administrator password with the key pair's `.pem`, pasted or chosen each time (never saved or sent to AWS). Copy it, or use it for the server's sign-in. Needs `ec2:GetPasswordData`.
 - **Port forwarding** through a server: any port on it (SQL Server, HTTPS, WinRM ...) or on a host behind it (an RDS
   database, an internal site), as `localhost:<port>` on your PC.
 - **Serial console** (EC2 Serial Console) in a terminal tab: the server's serial port, reached through AWS rather than
@@ -171,7 +173,7 @@ Then click **Sign in**.
 | Ctrl+, | Settings |
 | Ctrl+Alt+End | Ctrl+Alt+Del inside a Remote Desktop session |
 
-- **Right-click a server** for Connect (and Connect with SSH / Remote Desktop / VNC), Connect as, Serial console, Manage server, Port forwarding, New server like this one,
+- **Right-click a server** for Connect (and Connect with SSH / Remote Desktop / VNC), Connect as, Serial console, Sign-in for this server, Get Windows password, Manage server, Port forwarding, New server like this one,
   Start / Stop / Reboot (on every selected server) and Terminate.
 - **Right-click a tab** for Reconnect, Send Ctrl+Alt+Del, Move left / right, Pop out to own window, Dock to bottom
   and Close. A popped-out window's bar has Return to main window, Full screen, Keep on top, Ctrl+Alt+Del and
@@ -186,7 +188,7 @@ Then click **Sign in**.
 | What | Where |
 |---|---|
 | Settings, saved connections, tabs to reopen | `%APPDATA%\SwitchboardRM\` (`settings.json`, `connections.json`, `tabs.json`) |
-| Remote Desktop passwords | Windows Credential Manager, `SwitchboardRM:<user>` (encrypted with your Windows sign-in); one-off and Connect as passwords only in memory |
+| Remote Desktop passwords | Windows Credential Manager, `SwitchboardRM:<user>`, or `SwitchboardRM:server:<instance id>` for a server's own sign-in (encrypted with your Windows sign-in); one-off and Connect as passwords only in memory |
 | AWS profiles and temporary keys | `~/.aws/config` and `~/.aws/credentials`, as used by the AWS CLI |
 | SSH keys and known hosts | `%USERPROFILE%\.ssh` (Switchboard only runs `ssh`) |
 | Logs (rotated at 10 MB) | `%LOCALAPPDATA%\SwitchboardRM\logs` (File > Open log folder) |
