@@ -37,3 +37,15 @@ installer-output/
 
 # Exported development conversation (contains organisation-specific data; never publish)
 switchboard-conversation.md
+
+# Secrets: the repository is public. Never commit certificates, keys or credentials (git-release.ps1 refuses them too)
+*.pfx
+*.p12
+*.pem
+*.key
+*.snk
+.env
+.env.*
+credentials.json
+# Claude Code's per-user settings for this folder (permissions, local paths)
+.claude/settings.local.json

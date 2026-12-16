@@ -97,6 +97,7 @@ internal static class EntraSignIn
             return (0, $"Signed in as {role.Role}", "");
         }
         catch (OperationCanceledException) { return (-2, "", "Sign-in was cancelled."); }
+        catch (Aws.FileWriteException ex) { return (1, "", "Signed in, but " + ex.Message); }   // AWS did accept it
         catch (Exception ex)
         {
             string why = Aws.Describe(ex);

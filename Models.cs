@@ -191,6 +191,11 @@ internal sealed class AppSettings
     public bool KeepSignedIn { get; set; } = true;
     /// <summary>Remove the profile's AWS keys when the app closes.</summary>
     public bool SignOutOnClose { get; set; } = true;
+    /// <summary>
+    /// Profiles signed in while Switchboard ran (the profile can be changed mid-session), so sign-out on close, or the
+    /// clean-up after a crash, signs all of them out, not only the last one. Cleared once they're signed out.
+    /// </summary>
+    public List<string> SignedInProfiles { get; set; } = new();
     /// <summary>The list tab last shown: false = AWS servers, true = saved RDP connections.</summary>
     public bool SavedView { get; set; }
     /// <summary>Columns for the saved-connections tab (the AWS tab uses Columns).</summary>

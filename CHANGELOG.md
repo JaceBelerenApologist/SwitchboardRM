@@ -3,6 +3,100 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.32.2 (2026-12-16)
+
+- The copying of settings and saved passwords from AWS RDP Launcher (versions before 2.0) at every start is gone: it
+  was needed once, when the app was renamed, and nobody is still on those versions.
+- Fixed: a saved Remote Desktop password you deleted could come back the next time Switchboard started. That start-up
+  copy brought back any password still saved under AWS RDP Launcher's old name in Windows Credential Manager whenever
+  Switchboard had none for that user. Old "AwsRdpLauncher:" entries in Credential Manager and the
+  %APPDATA%\AwsRdpLauncher folder are no longer used and can be deleted.
+- Fixed: signing out of AWS (including the sign-out when Switchboard closes, on by default) could delete a profile's
+  long-term access keys from ~/.aws/credentials for good. Sign-out removed the keys of any profile that wasn't SSO,
+  without checking they were the temporary keys a sign-in writes. It now removes keys only from a profile that has
+  a session token or an expiry; long-term keys (an IAM user's, from "aws configure") are never touched.
+- Fixed: after switching profile, closing Switchboard signed out only the profile in use at the end, leaving the
+  others' temporary keys on disk until they ran out (the clean-up after a crash had the same gap). Switchboard now
+  remembers every profile signed in while it runs and signs them all out.
+- Fixed: Import settings wrote any setting from the file into ~/.aws/config. A file someone gave you could add
+  credential_process (a program AWS tools run) or, through a line break in a value, whole new sections. Import now
+  leaves out settings that run a program, refuses names and values with line breaks or brackets, and lists anything
+  left out when it finishes.
+- Fixed: a sign-in or renewal at the moment another program (such as the AWS CLI) had ~/.aws/credentials open failed
+  with "AWS didn't accept the sign-in", and left a temporary file holding the new keys in the .aws folder. The write
+  is now retried for a couple of seconds, the temporary file is always removed, and a failure says it was the file.
+- Fixed: if the background renewal of the sign-in failed unexpectedly, Sign in only said "Already renewing" until
+  Switchboard was restarted, and Sign out stayed greyed out.
+- Fixed: profile names are now matched case-sensitively in the AWS files, as the AWS CLI does: signing in or out as
+  "dev" no longer touches the keys of a separate "Dev" profile. Removing a profile now also writes the files safely
+  (via a temporary file), like every other change to them.
+- Fixed: a damaged or tampered export file could freeze Import settings while it checked the password (the file sets
+  how many rounds the check takes); absurd values are now refused.
+- Fixed: closing a Remote Desktop or VNC tab while it was reconnecting left the new Session Manager tunnel running
+  (its plugin, a local port and a session in AWS) until Switchboard exited, because the tunnel arrived after the tab
+  had gone; a VNC tab could also show an "Unexpected error". A tunnel that arrives for a closed tab is now closed at
+  once.
+- Fixed: choosing Reconnect twice quickly on an SSH or VNC tab opened two tunnels and left the first one running. The
+  newer reconnect now takes over and the older one closes its tunnel.
+- Fixed: when Switchboard closed, port forwards were stopped only after signing out of AWS, so ending their Session
+  Manager sessions failed and AWS kept them open until they timed out. They now stop with the tabs, before sign-out.
+- Fixed: when a Remote Desktop tab gave up reconnecting after 10 minutes, its last tunnel stayed open until the tab
+  was closed. It now closes when the tab gives up (Reconnect now opens a fresh one).
+- Fixed: a tunnel counted as ready as soon as anything was listening on its local port. If another program took the
+  port in the moment between Switchboard choosing it and the Session Manager plugin starting, Remote Desktop could
+  have connected, and sent the sign-in, to that program. A tunnel is now ready only once the plugin reports it
+  opened that port.
+- Fixed: closing a Remote Desktop tab in its first seconds could show "Could not start Remote Desktop: Cannot access a
+  disposed object".
+- Fixed: Update now's check that an update comes from the same publisher compared only the certificates' names, which
+  anyone can copy into a certificate of their own. It now checks keys: where this PC trusts Switchboard's signature,
+  the update must be trusted too and issued by the same certificate authority (the same CA key); elsewhere, it must
+  be signed with the same key as the copy that's running. A new signing key therefore needs one manual install.
+- Fixed: for a Switchboard installed for all users, declining Windows' permission prompt for an update left
+  Switchboard closed. The prompt now comes before Switchboard closes, and declining it keeps Switchboard open.
+- The downloaded update is kept in a new folder with a random name, held so nothing else can change it between being
+  checked and being run, and deleted if the download fails part-way; earlier updates' downloads are cleaned up.
+- Fixed: the setup's clean-up of the bundled tools ran on a first install too, so installing into an existing folder
+  deleted that folder's own "tools" subfolder. It now runs only when upgrading an existing Switchboard.
+- Fixed: changing a running server's instance type could leave it stopped: if AWS refused the new type, or had no
+  capacity to start it, nothing started it again, and closing the Server window part-way abandoned it between steps.
+  A server that was running is now always started again: on its old type if the change fails, or changed back to
+  the old type if it won't start on the new one. Once the server has been stopped, closing the window doesn't stop
+  the change, and closing the window while any change is running asks first.
+- Fixed: growing the system disk of an Amazon Linux 2023 or Ubuntu server grew the disk in AWS but never extended
+  its file system. The script picked the highest-numbered partition, which on those images is a small boot
+  partition (127/128, or 14/15), not the root partition at the end of the disk. It now picks the partition that
+  starts last on the disk.
+- Fixed: the Server window's Terminate asked to type an empty name for a server without a Name tag, so a single space
+  enabled it. A server without a name is now confirmed by its instance ID.
+- Attaching a copy of a Linux server's own system disk now warns that, while the copy is attached, a restart may
+  start the server from the copy (both disks have the same file-system ID), and suggests detaching it first.
+- Fixed: Grow disk on the Server window didn't check EBS's limits (it offered st1/sc1 for the system disk, and sizes
+  the type doesn't allow), leaving AWS's error to explain. It now checks them first, as the Volumes window does.
+- gp3 disks can now be up to 64 TiB, with up to 80,000 IOPS and 2,000 MB/s, the limits AWS raised them to in
+  September 2025 (Switchboard still allowed only 16 TiB, 16,000 IOPS and 1,000 MB/s).
+- Fixed: Inside the server could leave its one-off key, or a large command output file, on the server when a command
+  was cancelled or failed part-way (both readable by SYSTEM / root only; no password is ever in them). They are now
+  removed in every case.
+- Fixed: End process used the process list as it was when last read, and process IDs get reused, so it could end a
+  different process that had taken the same ID. It now ends a process only if that ID is still the same program,
+  started at the same time, and says which were skipped.
+- Fixed: waiting for a Run Command could go on until the window closed if the server never picked the command up.
+- Fixed: dropping a file or link onto a terminal tab replaced the terminal with that page while the shell kept running
+  underneath, and the page could then type into the shell. Nothing can replace the terminal page now, and only the
+  terminal page itself can send keystrokes or use the clipboard.
+- Fixed: a Claude Code tab restored from saved tabs (or from an imported backup) put its saved conversation ID on
+  Claude Code's command line unchecked; only a real conversation ID (a GUID) is used now.
+- Links that programs print in a terminal now open in the default browser (web addresses only), not in a bare
+  window inside Switchboard.
+- Right-click paste in a terminal now pastes as a paste, like Ctrl+V, so a shell doesn't run a multi-line paste line
+  by line as it arrives.
+- Fixed: every terminal start or reconnect left two Windows handles open until Switchboard closed, and resizing the
+  window at the moment a terminal's program ended could crash Switchboard.
+- Fixed: if the embedded browser failed to start once, every later terminal and claude.ai tab failed until
+  Switchboard was restarted; the next tab now tries again.
+- Fixed: Claude Code installed with npm didn't start from a user folder with &, ( ) or ^ in its name.
+
 ## 3.32.1 (2026-12-16)
 
 - The details panel under the server list no longer repeats the server's Name tag at the bottom: the name is already

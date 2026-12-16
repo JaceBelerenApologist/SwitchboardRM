@@ -274,13 +274,19 @@ internal static class ServerAdmin
 
     /// <summary>
     /// Change the instance type: stop (if running) and wait, change, then start again if it was running.
-    /// progress gets a line per step.
+    /// progress gets a line per step. A server that was running is always started again, whatever happens after it
+    /// was stopped: if the change fails, on its old type; if it won't start on the new type (no capacity, a type the
+    /// image can't run on), changed back to the old type and started. Once it has been stopped, the window closing
+    /// doesn't abandon it either (ct only cancels the wait before that).
     /// </summary>
     public static async Task ChangeTypeAsync(string profile, string region, string instanceId, string newType,
         IProgress<string> progress, CancellationToken ct)
     {
         using var ec2 = Ec2(profile, region);
-        string state = await StateAsync(ec2, instanceId, ct);
+        var res = await ec2.DescribeInstancesAsync(new DescribeInstancesRequest { InstanceIds = new List<string> { instanceId } }, ct);
+        var inst = L(res.Reservations).SelectMany(r => L(r.Instances)).FirstOrDefault();
+        string state = inst?.State?.Name?.Value ?? "";
+        string oldType = inst?.InstanceType?.Value ?? "";
         bool wasRunning = state is "running" or "pending";
         if (state is not ("running" or "pending" or "stopped" or "stopping"))
             throw new InvalidOperationException($"the server is {state}; its type can only be changed when it's running or stopped");
@@ -293,19 +299,46 @@ internal static class ServerAdmin
                 await ec2.StopInstancesAsync(new StopInstancesRequest { InstanceIds = new List<string> { instanceId } }, ct);
             }
             progress?.Report("Waiting for the server to stop ...");
-            await WaitForStateAsync(ec2, instanceId, "stopped", TimeSpan.FromMinutes(15), ct);
+            // not cancelled by the window closing: a server stopped for this change must get to the restart below
+            await WaitForStateAsync(ec2, instanceId, "stopped", TimeSpan.FromMinutes(15), CancellationToken.None);
         }
 
+        // From here the server is stopped because of this change: nothing below is cancelled by the window closing
+        var none = CancellationToken.None;
         progress?.Report($"Changing the type to {newType} ...");
-        await ec2.ModifyInstanceAttributeAsync(new ModifyInstanceAttributeRequest { InstanceId = instanceId, InstanceType = newType }, ct);
-        Log.Write($"Server: {instanceId} type changed to {newType}");
-
-        if (wasRunning)
+        try
         {
-            progress?.Report("Starting the server again ...");
-            await ec2.StartInstancesAsync(new StartInstancesRequest { InstanceIds = new List<string> { instanceId } }, ct);
-            await WaitForStateAsync(ec2, instanceId, "running", TimeSpan.FromMinutes(10), ct);
+            await ec2.ModifyInstanceAttributeAsync(new ModifyInstanceAttributeRequest { InstanceId = instanceId, InstanceType = newType }, none);
+            Log.Write($"Server: {instanceId} type changed to {newType}");
         }
+        catch (Exception changeError)
+        {
+            Log.Write($"Server: {instanceId} type change to {newType} failed: {Aws.Describe(changeError)}");
+            if (!wasRunning) throw;
+            progress?.Report($"The type couldn't be changed; starting the server again as {oldType} ...");
+            await StartAndWaitAsync(ec2, instanceId, none);
+            throw new InvalidOperationException($"the type wasn't changed ({Aws.Friendly(changeError)}); the server was started again as {oldType}");
+        }
+
+        if (!wasRunning) return;
+        progress?.Report("Starting the server again ...");
+        try { await StartAndWaitAsync(ec2, instanceId, none); }
+        catch (Exception startError) when (oldType.Length > 0 && oldType != newType)
+        {
+            // e.g. no capacity for the new type in this zone, or a type this image can't run on: don't leave it stopped
+            Log.Write($"Server: {instanceId} didn't start as {newType}: {Aws.Describe(startError)}; changing back to {oldType}");
+            progress?.Report($"It didn't start as {newType}; changing back to {oldType} and starting it ...");
+            await WaitForStateAsync(ec2, instanceId, "stopped", TimeSpan.FromMinutes(15), none);
+            await ec2.ModifyInstanceAttributeAsync(new ModifyInstanceAttributeRequest { InstanceId = instanceId, InstanceType = oldType }, none);
+            await StartAndWaitAsync(ec2, instanceId, none);
+            throw new InvalidOperationException($"it wouldn't start as {newType} ({Aws.Friendly(startError)}), so it was changed back to {oldType} and started again");
+        }
+    }
+
+    private static async Task StartAndWaitAsync(AmazonEC2Client ec2, string instanceId, CancellationToken ct)
+    {
+        await ec2.StartInstancesAsync(new StartInstancesRequest { InstanceIds = new List<string> { instanceId } }, ct);
+        await WaitForStateAsync(ec2, instanceId, "running", TimeSpan.FromMinutes(10), ct);
     }
 
     // ================================================================== disks
@@ -336,41 +369,6 @@ internal static class ServerAdmin
             progress?.Report($"Waiting for AWS to apply the new size ({(state.Length > 0 ? state : "starting")}) ...");
             await Task.Delay(TimeSpan.FromSeconds(5), ct);
         }
-    }
-
-    /// <summary>Create a disk in the server's zone and attach it at the next free device name. Returns the volume ID.</summary>
-    public static async Task<string> AddDiskAsync(string profile, string region, ServerDetails server, int sizeGb, string type, bool encrypted,
-        IProgress<string> progress, CancellationToken ct)
-    {
-        using var ec2 = Ec2(profile, region);
-        string device = NextDevice(server);
-
-        progress?.Report($"Creating a {sizeGb} GiB {type} disk in {server.Zone} ...");
-        var create = new CreateVolumeRequest
-        {
-            AvailabilityZone = server.Zone, Size = sizeGb, VolumeType = Amazon.EC2.VolumeType.FindValue(type),
-            TagSpecifications = new List<TagSpecification>
-            {
-                new() { ResourceType = Amazon.EC2.ResourceType.Volume, Tags = new List<Tag> { new("Name", $"{server.Name} {device}") } },
-            },
-        };
-        if (encrypted) create.Encrypted = true;
-        string volumeId = (await ec2.CreateVolumeAsync(create, ct)).Volume.VolumeId;
-
-        var until = DateTime.UtcNow + TimeSpan.FromMinutes(5);
-        while (true)
-        {
-            var v = L((await ec2.DescribeVolumesAsync(new DescribeVolumesRequest { VolumeIds = new List<string> { volumeId } }, ct)).Volumes).FirstOrDefault();
-            if (v?.State?.Value == "available") break;
-            if (DateTime.UtcNow > until) throw new TimeoutException($"{volumeId} was created but isn't available after 5 minutes");
-            progress?.Report("Waiting for the new disk to be ready ...");
-            await Task.Delay(TimeSpan.FromSeconds(3), ct);
-        }
-
-        progress?.Report($"Attaching {volumeId} as {device} ...");
-        await ec2.AttachVolumeAsync(new AttachVolumeRequest { InstanceId = server.Id, VolumeId = volumeId, Device = device }, ct);
-        Log.Write($"Server: {volumeId} ({sizeGb} GiB {type}) attached to {server.Id} as {device}");
-        return volumeId;
     }
 
     /// <summary>Detach a (non-system) disk. The disk itself is kept and can be attached again.</summary>
@@ -419,7 +417,12 @@ internal static class ServerAdmin
                     CommandId = commandId, InstanceId = instanceId,
                 }, ct);
             }
-            catch (Amazon.SimpleSystemsManagement.Model.InvocationDoesNotExistException) { continue; }   // not registered yet
+            catch (Amazon.SimpleSystemsManagement.Model.InvocationDoesNotExistException)
+            {
+                // not registered yet; but one that never registers mustn't keep this waiting forever
+                if (DateTime.UtcNow > until) throw new TimeoutException("the server never picked up the script (is its SSM agent running?)");
+                continue;
+            }
 
             string status = inv.Status?.Value ?? "";
             string output = ((inv.StandardOutputContent ?? "") + (string.IsNullOrWhiteSpace(inv.StandardErrorContent) ? "" : "\n" + inv.StandardErrorContent)).Trim();
@@ -459,7 +462,9 @@ internal static class ServerAdmin
             $"[ -b \"$dev\" ] || dev={device}",
             $"[ -b \"$dev\" ] || dev={xvd}",
             "[ -b \"$dev\" ] || { echo \"Switchboard: this disk wasn't found on the server\"; exit 2; }",
-            "part=$(lsblk -lnpo NAME,TYPE \"$dev\" | awk '$2==\"part\"{p=$1} END{print p}')",
+            // the partition that ends the disk: the one starting furthest in, not the highest-numbered (Amazon Linux 2023
+            // has p1 root, then p127/p128 boot partitions; Ubuntu p1, then p14/p15), which is what growpart can grow
+            "part=$(for p in $(lsblk -lnpo NAME,TYPE \"$dev\" | awk '$2==\"part\"{print $1}'); do echo \"$(cat /sys/class/block/$(basename $p)/start) $p\"; done | sort -n | tail -1 | cut -d' ' -f2)",
             "target=$dev",
             "if [ -n \"$part\" ]; then num=$(echo \"$part\" | grep -o '[0-9]*$'); growpart \"$dev\" \"$num\" || true; target=$part; fi",
             "mnt=$(findmnt -nro TARGET -S \"$target\" | head -1)",
@@ -467,25 +472,6 @@ internal static class ServerAdmin
             "[ -n \"$mnt\" ] || { echo \"Switchboard: $target isn't mounted; the partition was grown, the file system wasn't\"; exit 0; }",
             "case \"$fs\" in xfs) xfs_growfs \"$mnt\" >/dev/null ;; ext2|ext3|ext4) resize2fs \"$target\" >/dev/null ;; *) echo \"Switchboard: $fs file systems aren't extended automatically\"; exit 2 ;; esac",
             "echo \"Switchboard: extended $mnt ($fs):\"; df -h \"$mnt\" | tail -1",
-        });
-    }
-
-    /// <summary>Windows: bring a newly attached disk online, initialize it (GPT) and format it (NTFS, next free letter).</summary>
-    public static string FormatNewDiskScript(string volumeId)
-    {
-        string id = volumeId.Replace("-", "");
-        return string.Join("\n", new[]
-        {
-            "$ErrorActionPreference = 'Stop'",
-            $"$id = '{id}'",
-            "for ($i = 0; $i -lt 30; $i++) { Update-HostStorageCache; $disk = Get-Disk | Where-Object { ($_.SerialNumber -replace '[^0-9a-zA-Z]', '') -like \"*$id*\" } | Select-Object -First 1; if ($disk) { break }; Start-Sleep -Seconds 2 }",
-            "if (-not $disk) { Write-Output 'Switchboard: the new disk didn''t appear in Windows (older, non-NVMe instance type?). Set it up in Disk Management.'; exit 2 }",
-            "if ($disk.PartitionStyle -ne 'RAW') { Write-Output 'Switchboard: the disk already has partitions, so it was left as it is.'; exit 0 }",
-            "if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }",
-            "if ($disk.IsReadOnly) { Set-Disk -Number $disk.Number -IsReadOnly $false }",
-            "Initialize-Disk -Number $disk.Number -PartitionStyle GPT",
-            "$vol = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter | Format-Volume -FileSystem NTFS -Confirm:$false",
-            "Write-Output (\"Switchboard: formatted as {0}: ({1:N1} GB, NTFS)\" -f $vol.DriveLetter, ($vol.Size / 1GB))",
         });
     }
 

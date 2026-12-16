@@ -115,7 +115,7 @@ internal sealed class ModifyVolumeForm : VolumeDialog
     private readonly NumericUpDown _size = new() { Width = 100, Maximum = 65536, ThousandsSeparator = true };
     private readonly ComboBox _type = new() { Width = 100, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly NumericUpDown _iops = new() { Width = 100, Maximum = 256000, Increment = 500, ThousandsSeparator = true };
-    private readonly NumericUpDown _throughput = new() { Width = 100, Maximum = 1000, Increment = 25 };
+    private readonly NumericUpDown _throughput = new() { Width = 100, Maximum = 2000, Increment = 25 };
     private readonly Label _cost = new() { AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 10, 0, 0) };
     private readonly Label _problem = Problem();
 
@@ -133,7 +133,7 @@ internal sealed class ModifyVolumeForm : VolumeDialog
         _size.Value = Math.Max(_size.Minimum, volume.SizeGb);
         _type.SelectedItem = VolumeRules.Types.Contains(volume.Type) ? volume.Type : "gp3";
         _iops.Value = Math.Clamp(volume.Iops > 0 ? volume.Iops : 3000, 0, 256000);
-        _throughput.Value = Math.Clamp(volume.Throughput > 0 ? volume.Throughput : 125, 0, 1000);
+        _throughput.Value = Math.Clamp(volume.Throughput > 0 ? volume.Throughput : 125, 0, 2000);
         var grid = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Margin = new Padding(0) };
         void Add(string caption, Control c) { grid.Controls.Add(new Label { Text = caption, AutoSize = true, Margin = new Padding(0, 6, 12, 4) }); grid.Controls.Add(c); }
         Add("Size (GiB)", _size);

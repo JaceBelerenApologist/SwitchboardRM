@@ -68,7 +68,7 @@ internal sealed partial class ServerForm : Form
     private readonly NumericUpDown _growTo = new() { Minimum = 1, Maximum = 65536, Width = 90 };
     private readonly ComboBox _growType = new() { Width = 130, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly ThemedCheckBox _extend = new() { Text = "Then extend the partition and file system inside the OS (through Systems Manager)", AutoSize = true, Checked = true, Margin = new Padding(0, 6, 0, 0) };
-    private readonly NumericUpDown _addSize = new() { Minimum = 1, Maximum = 16384, Value = 100, Width = 90 };
+    private readonly NumericUpDown _addSize = new() { Minimum = 1, Maximum = 65536, Value = 100, Width = 90 };
     private readonly ComboBox _addType = new() { Width = 100, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly ThemedCheckBox _addEncrypted = new() { Text = "Encrypted", AutoSize = true, Checked = true, Margin = new Padding(12, 6, 0, 0) };
     private readonly TextBox _diskOutput = Readout(PageWidth, 90);
@@ -228,6 +228,21 @@ internal sealed partial class ServerForm : Form
         await LoadDetailsAsync();
     }
 
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        // Something is changing the server (a type change, a disk ...). Closing stops waiting for it and can leave the
+        // job half-done (a type change still restarts the server, but nothing shows the result), so ask first.
+        if (_busy && _guard.Enabled && e.CloseReason == CloseReason.UserClosing &&
+            MessageBox.Show(this, "Switchboard is still making a change to this server. Close the window anyway?\n\n" +
+                    "The change carries on in AWS where it can, but this window won't show how it ends.", "Server",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            e.Cancel = true;
+            return;
+        }
+        base.OnFormClosing(e);
+    }
+
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         _shotTimer.Stop();
@@ -347,7 +362,8 @@ internal sealed partial class ServerForm : Form
         var terminate = new Button { Text = "Terminate this server ...", AutoSize = true, MinimumSize = new Size(180, 32), Margin = new Padding(0, 8, 0, 0) };
         terminate.Click += (_, _) =>
         {
-            using var f = new TerminateForm(_profile, _region, _instanceId, _details?.Name ?? _instanceId);
+            using var f = new TerminateForm(_profile, _region, _instanceId,
+                string.IsNullOrWhiteSpace(_details?.Name) ? _instanceId : _details.Name);
             if (f.ShowDialog(this) == DialogResult.OK && f.Terminated) { Terminated = true; _guard.Enabled = false; Close(); }
         };
         return Page(
@@ -796,10 +812,12 @@ internal sealed partial class ServerForm : Form
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
+            if (IsDisposed) { Log.Write($"Server: type change of {_instanceId} ended after its window closed: {ex.Message}"); return; }
+            string why = ex is InvalidOperationException ? ex.Message : Aws.Friendly(ex);
             await LoadDetailsAsync();
-            Status($"The type change didn't finish: {Aws.Friendly(ex)}. The server is now {_details?.State}.", accent: true);
+            Status($"The type change didn't finish: {why}. The server is now {_details?.State}.", accent: true);
         }
-        finally { _busy = false; UseWaitCursor = false; }
+        finally { _busy = false; if (!IsDisposed) UseWaitCursor = false; }
     }
 
     // ------------------------------------------------------------------ disks
@@ -845,6 +863,13 @@ internal sealed partial class ServerForm : Form
         string type = _growType.SelectedIndex > 0 ? _growType.SelectedItem as string : "";
         bool extend = _extend.Checked;
         bool canExtend = Met(Need.Agent);
+        // the same EBS limits the Volumes window checks, so a mistake gets a plain answer, not AWS's error
+        string newType = type.Length > 0 ? type : d.Type;
+        if (d.IsRoot && newType is "st1" or "sc1") { Status($"The system disk can't be {newType}: AWS can't start a server from that type.", accent: true); return; }
+        bool keepsPerformance = newType == d.Type;   // a type change gets the new type's defaults (gp3: 3,000 IOPS, 125 MB/s)
+        int iops = keepsPerformance ? d.Iops : newType == "gp3" ? 3000 : VolumeRules.IopsRange(newType).Min;
+        int throughput = keepsPerformance ? d.Throughput : newType == "gp3" ? 125 : 0;
+        if (VolumeRules.Check(newType, size, iops, throughput) is { } problem) { Status(problem + ".", accent: true); return; }
         string question = $"Grow {d.Device} ({d.VolumeId}) from {d.SizeGb} GiB to {size} GiB" + (type.Length > 0 ? $" and change it to {type}" : "") + "?" +
                           (extend && canExtend ? "\n\nThen its partition and file system are extended inside the operating system." :
                            extend ? "\n\nSystems Manager can't reach the server right now, so extend the partition yourself later." : "") +
@@ -1190,9 +1215,18 @@ internal sealed partial class ServerForm : Form
         if (_busy || _details == null) return;
         if ((_snapshots.SelectedItems.Count > 0 ? _snapshots.SelectedItems[0].Tag : null) is not BackupItem snap) { Status("Select a snapshot first.", accent: true); return; }
         if (!snap.State.StartsWith("completed", StringComparison.OrdinalIgnoreCase)) { Status("That snapshot isn't finished yet.", accent: true); return; }
+        // A copy of a Linux server's own system disk carries the same file-system ID and label as the disk it boots from,
+        // so at the next restart Linux may boot from (or mount) the copy instead: the server would quietly run on old data.
+        bool rootCopy = !_details.IsWindows && _details.Volumes.Any(v => v.IsRoot && v.VolumeId == snap.VolumeId);
+        string warning = rootCopy
+            ? "\n\nThis is a copy of the server's system disk. On Linux both disks then have the same file-system ID, so if the " +
+              "server restarts while the copy is attached it may start from the copy (old data). Copy off what you need and " +
+              "detach the copy before any restart, or attach it to another server instead."
+            : "";
         if (MessageBox.Show(this, $"Create a new disk from {snap.Id} ({snap.Name}, taken {snap.Created:yyyy-MM-dd HH:mm}) and attach it to " +
-                                  $"{_details.Name}? The server's own disks aren't changed. The new disk is charged until you detach and delete it.",
-                "Attach a copy", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+                                  $"{_details.Name}? The server's own disks aren't changed. The new disk is charged until you detach and delete it." + warning,
+                "Attach a copy", MessageBoxButtons.OKCancel, rootCopy ? MessageBoxIcon.Warning : MessageBoxIcon.Question,
+                rootCopy ? MessageBoxDefaultButton.Button2 : MessageBoxDefaultButton.Button1) != DialogResult.OK) return;
         _busy = true;
         UseWaitCursor = true;
         try
@@ -1211,7 +1245,9 @@ internal sealed partial class ServerForm : Form
             }
             Changed = true;
             await LoadDetailsAsync();
-            Status("Done. When you've finished with the copy, detach it on the Disks page (and delete it in the AWS console).");
+            Status(rootCopy
+                ? "Done. Detach the copy (Disks page) before the server restarts: it's a copy of the system disk."
+                : "Done. When you've finished with the copy, detach it on the Disks page (and delete it in the AWS console).", accent: rootCopy);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) { Status("The copy wasn't attached: " + Aws.Friendly(ex), accent: true); }
@@ -1452,6 +1488,7 @@ internal sealed partial class ServerForm : Form
 
     private void Status(string text, bool accent = false)
     {
+        if (IsDisposed || _status.IsDisposed) return;   // a change still finishing after the window closed
         _status.ForeColor = accent ? Theme.Current.AccentFore : Theme.Current.Muted;
         _status.Text = text;
     }

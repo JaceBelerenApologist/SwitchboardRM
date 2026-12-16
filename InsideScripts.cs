@@ -236,13 +236,31 @@ internal static class InsideScripts
         true
         """;
 
+    /// <summary>
+    /// End the selected processes. The list may be minutes old and process IDs get reused, so each one is ended only if
+    /// that ID still belongs to the same program, started at the same time (rows: name, ID, ..., start time at [7]).
+    /// </summary>
     public static string EndProcesses(bool w, List<string[]> rows)
     {
-        var pids = rows.Select(r => Num(r[1])).ToList();
-        return w
-            ? $"foreach ($p in @({string.Join(", ", pids)})) {{ Stop-Process -Id $p -Force -ErrorAction Stop }}\n'Ended.'"
-            : $"for p in {string.Join(" ", pids)}; do kill -TERM \"$p\" 2>/dev/null; done\nsleep 3\n" +
-              $"for p in {string.Join(" ", pids)}; do if kill -0 \"$p\" 2>/dev/null; then kill -KILL \"$p\" || return 1; fi; done\necho Ended.";
+        if (w)
+        {
+            var checks = rows.Select(r => $"@({Num(r[1])}, {A(true, r[0])}, {A(true, r.Length > 7 ? r[7] : "")})");
+            return $"$skipped = 0\nforeach ($w in @({string.Join(", ", checks)})) {{\n" +
+                   "  $p = Get-Process -Id $w[0] -ErrorAction SilentlyContinue; if (-not $p) { continue }\n" +
+                   "  if ($p.ProcessName -ne $w[1] -or (D $p.StartTime) -ne $w[2]) { \"!Process $($w[0]) isn't the same process any more (it restarted, or its ID was reused), so it wasn't ended. Refresh the list.\"; $skipped++; continue }\n" +
+                   "  Stop-Process -Id $w[0] -Force -ErrorAction Stop\n}\nif ($skipped -eq 0) { 'Ended.' }";
+        }
+        var lines = rows.Select(r => $"sb_same {Num(r[1])} {A(false, r[0])} {A(false, r.Length > 7 ? r[7] : "")}");
+        return "sb_same() {\n" +
+               "  kill -0 \"$1\" 2>/dev/null || return 0\n" +
+               "  c=$(ps -o comm= -p \"$1\" | sed 's/^ *//;s/ *$//'); s=$(ps -o lstart= -p \"$1\" | tr -s ' ' | sed 's/^ *//;s/ *$//')\n" +
+               "  if [ \"$c\" != \"$2\" ] || [ \"$s\" != \"$3\" ]; then echo \"!Process $1 isn't the same process any more (it restarted, or its ID was reused), so it wasn't ended. Refresh the list.\"; sb_skipped=1; return 0; fi\n" +
+               "  sb_pids=\"$sb_pids $1\"\n}\n" +
+               "sb_pids=''; sb_skipped=0\n" + string.Join("\n", lines) + "\n" +
+               "for p in $sb_pids; do kill -TERM \"$p\" 2>/dev/null; done\n" +
+               "[ -n \"$sb_pids\" ] && sleep 3\n" +
+               "for p in $sb_pids; do if kill -0 \"$p\" 2>/dev/null; then kill -KILL \"$p\" || return 1; fi; done\n" +
+               "[ \"$sb_skipped\" = 0 ] && echo Ended.\ntrue";
     }
 
     // ================================================================== logs

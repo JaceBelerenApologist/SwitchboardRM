@@ -12,6 +12,8 @@ internal sealed class Session
     public Instance Inst;
     public Protocol Kind = Protocol.Rdp;
     public Tunnel Tunnel;
+    /// <summary>Counts tunnel openings for this tab: an opening that a newer one replaced closes its own tunnel.</summary>
+    public int TunnelRequest;
     public RdpHost Rdp;          // Remote Desktop sessions
     public TerminalHost Term;    // SSH sessions and local shells
     public ClaudeWebHost Web;    // the claude.ai tab (a page, not a terminal)
@@ -357,6 +359,8 @@ internal sealed class MainForm : Form
     }
 
     private string Profile => _lastProfile;
+    /// <summary>The app's settings, for start-up's clean-up after a crash (which must change this copy, not its own).</summary>
+    internal AppSettings Settings => _settings;
 
     // ---------------------------------------------------------------- UI
 
@@ -1061,7 +1065,8 @@ internal sealed class MainForm : Form
         _timer.Stop();
         _authTimer.Stop();
         _autoRefreshTimer.Stop();
-        int awsSessions = _sessions.Count(x => x.Tunnel != null);
+        // port forwards count too: they must end before signing out, or AWS keeps their sessions open until they time out
+        int awsSessions = _sessions.Count(x => x.Tunnel != null) + _forwards.Count(f => f.Tunnel != null);
         bool signOut = _settings.SignOutOnClose && !_updating;   // an update restarts Switchboard: stay signed in
         Hide();
         _tray.Visible = false;   // exiting: no icon left behind while the clean-up finishes
@@ -1073,6 +1078,11 @@ internal sealed class MainForm : Form
             var took = System.Diagnostics.Stopwatch.StartNew();
             CloseSession(s); // also asks AWS to end each tunnelled session
             if (took.ElapsedMilliseconds > 1000) Log.Write($"Closing: {title} took {took.ElapsedMilliseconds} ms");
+        }
+        if (_forwards.Count > 0)
+        {
+            Log.Write($"Closing: stopping {_forwards.Count} port forward(s)");
+            foreach (var f in _forwards.ToList()) StopForward(f);   // also asks AWS to end each one's session
         }
         Log.Write("Closing: sessions ended");
 
@@ -1100,7 +1110,9 @@ internal sealed class MainForm : Form
             {
                 card.SetStatus("Signing out of AWS ...");
                 card.Refresh();
-                Log.Write("Closing: " + await Aws.SignOutAsync(Profile));
+                Log.Write("Closing: " + await Aws.SignOutAllAsync(_settings.SignedInProfiles.Append(Profile)));
+                _settings.SignedInProfiles.Clear();
+                _settings.Save();
             }
         }
         catch (Exception ex) { Log.Write("Clean-up on close failed: " + ex.Message); }
@@ -1137,6 +1149,7 @@ internal sealed class MainForm : Form
         {
             string what = await Aws.SignOutAsync(Profile);
             Log.Write("Sign out: " + what);
+            if (_settings.SignedInProfiles.Remove(Profile)) _settings.Save();
             SetAuth(null);
             _signedOutByUser = true;
             SetStatus($"Signed out of AWS ({Profile}). Open sessions keep running; sign in again to connect to AWS servers.");
@@ -1542,6 +1555,7 @@ internal sealed class MainForm : Form
             catch (Exception ex)
             {
                 Log.Write($"RDP start for {inst.Id} failed: {ex}");
+                if (!_sessions.Contains(session)) return;   // the tab was closed while it started: nothing to report
                 CloseSession(session);
                 MessageBox.Show(this, ex.Message, "Could not start Remote Desktop", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
@@ -2564,12 +2578,19 @@ internal sealed class MainForm : Form
         s.WasConnected = false;
         if (!s.Inst.IsSaved)
         {
+            s.TunnelRequest++;   // an earlier reconnect still opening its tunnel: this one replaces it
             try { s.Tunnel?.Dispose(); } catch { }
             s.Tunnel = null;
             if (!await EnsureSignedInAsync($"reconnecting to {s.Inst.Name}")) { SetStatus("Not signed in to AWS."); return; }
-            try { s.Tunnel = await Tunnel.StartAsync(s.Inst, Profile, 5900); }
+            try
+            {
+                var tunnel = await OpenTabTunnelAsync(s, 5900);
+                if (tunnel == null) return;   // tab closed, or a newer reconnect took over
+                s.Tunnel = tunnel;
+            }
             catch (Exception ex) { SetStatus($"Couldn't reopen the tunnel to {s.Inst.Name}: {(ex is TunnelException ? ex.Message : Aws.Friendly(ex))}"); return; }
         }
+        if (!_sessions.Contains(s) || s.Vnc == null || s.Vnc.IsDisposed) return;   // closed while signing in
         await s.Vnc.StartAsync(VncTarget(s).Host, VncTarget(s).Port);
     }
 
@@ -3212,7 +3233,7 @@ internal sealed class MainForm : Form
                 : $"Update to {update.Version} now? Switchboard closes, updates and starts again.")) return;
 
         _updateNow.Enabled = false;
-        string setup;
+        FileStream setup;
         try
         {
             setup = await Updater.DownloadAsync(update, new Progress<int>(p => SetStatus($"Downloading the update: {p}%")), CancellationToken.None);
@@ -3232,9 +3253,11 @@ internal sealed class MainForm : Form
         try { Updater.RunSetup(setup, allUsers); }
         catch (Exception ex)
         {
-            // e.g. the permission prompt was declined
+            // e.g. the permission prompt was declined (all-users installs): Switchboard stays open
             Log.Write("Update setup didn't start: " + ex.Message);
-            SetStatus("The update didn't start: " + ex.Message);
+            SetStatus(ex is System.ComponentModel.Win32Exception { NativeErrorCode: 1223 }
+                ? "The update wasn't installed: Windows' permission prompt was declined."
+                : "The update didn't start: " + ex.Message);
             _updateNow.Enabled = true;
             return;
         }
@@ -3290,8 +3313,9 @@ internal sealed class MainForm : Form
         var session = new Session { Inst = inst, Kind = Protocol.Local, Term = term, Page = page, Docked = docked, StartFolder = folder };
         // Claude Code: each tab has its own conversation ID, so a restart or restore goes back to that conversation
         // (not just the folder's newest, which another tab in the same folder may own)
-        if (claude) session.ClaudeSession = claudeSession ?? Guid.NewGuid().ToString();
-        string CommandLine() => claude ? shell.CommandLine + Shells.ClaudeSessionArgs(session.ClaudeSession) : ShellCommandLine(shell);
+        // a saved ID that isn't a GUID (a damaged or crafted tabs.json) starts a new conversation instead
+        if (claude) session.ClaudeSession = Guid.TryParse(claudeSession, out var savedId) ? savedId.ToString() : Guid.NewGuid().ToString();
+        string CommandLine() => claude ? shell.With(Shells.ClaudeSessionArgs(session.ClaudeSession)) : ShellCommandLine(shell);
         _sessions.Add(session);
         if (docked)
         {
@@ -3406,6 +3430,22 @@ internal sealed class MainForm : Form
         await RunSshAsync(session, reconnect: false);
     }
 
+    /// <summary>
+    /// Open a Session Manager tunnel for an existing tab (reconnects). Opening can take up to 30 s: if the tab was closed
+    /// meanwhile, or another reconnect of the same tab started after this one, this tunnel isn't wanted any more and is
+    /// closed at once. Otherwise it would run on (plugin, local port, AWS session) until Switchboard exits. Returns
+    /// null then, and the caller stops. Errors from opening are passed on.
+    /// </summary>
+    private async Task<Tunnel> OpenTabTunnelAsync(Session s, int remotePort)
+    {
+        int request = ++s.TunnelRequest;
+        var tunnel = await Tunnel.StartAsync(s.Inst, Profile, remotePort);
+        if (_sessions.Contains(s) && request == s.TunnelRequest) return tunnel;
+        Log.Write($"{s.Inst.Name}: tunnel opened after its tab {(_sessions.Contains(s) ? "started another reconnect" : "was closed")}; closing it");
+        try { tunnel.Dispose(); } catch { }
+        return null;
+    }
+
     /// <summary>(Re)start ssh in an SSH tab, opening a fresh tunnel first for AWS servers.</summary>
     private async Task RunSshAsync(Session s, bool reconnect)
     {
@@ -3420,6 +3460,7 @@ internal sealed class MainForm : Form
 
         if (!inst.IsSaved)
         {
+            s.TunnelRequest++;   // an earlier reconnect still opening its tunnel: this one replaces it
             s.Tunnel?.Dispose();
             s.Tunnel = null;
             if (reconnect && !await EnsureSignedInAsync($"reconnecting to {inst.Name}"))
@@ -3432,7 +3473,12 @@ internal sealed class MainForm : Form
             SetStatus($"Opening SSH tunnel to {inst.Name} ...");
             for (int attempt = 1; s.Tunnel == null; attempt++)
             {
-                try { s.Tunnel = await Tunnel.StartAsync(inst, Profile, 22); }
+                try
+                {
+                    var tunnel = await OpenTabTunnelAsync(s, 22);
+                    if (tunnel == null) return;   // tab closed, or a newer reconnect took over
+                    s.Tunnel = tunnel;
+                }
                 catch (TunnelException ex)
                 {
                     Log.Write($"SSH tunnel to {inst.Id} failed: {ex.Message}");
@@ -3798,10 +3844,14 @@ internal sealed class MainForm : Form
                     if (!s.Inst.IsSaved)
                     {
                         // a fresh Session Manager tunnel: the old one ended with the connection
+                        s.TunnelRequest++;
                         try { s.Tunnel?.Dispose(); } catch { }
                         s.Tunnel = null;
-                        s.Tunnel = await Tunnel.StartAsync(s.Inst, Profile);
+                        var tunnel = await OpenTabTunnelAsync(s, 3389);
+                        if (tunnel == null) return;   // the tab was closed while the tunnel opened
+                        s.Tunnel = tunnel;
                     }
+                    if (!_sessions.Contains(s) || s.Rdp == null || s.Rdp.IsDisposed) return;
                     s.DisconnectReason = -1;
                     s.ExtendedReason = 0;
                     await StartRdpAsync(s);
@@ -3832,6 +3882,10 @@ internal sealed class MainForm : Form
         }
         if (!s.Reconnecting || !_sessions.Contains(s)) return;
         s.Reconnecting = false;
+        // gave up: the last attempt's tunnel would otherwise keep its plugin, port and AWS session until the tab closes
+        // (Reconnect now opens a fresh one)
+        try { s.Tunnel?.Dispose(); } catch { }
+        s.Tunnel = null;
         s.Page.Text = RdpTitle(s, " (disconnected)");
         ShowOverlay(s, $"Couldn't reconnect to {s.Inst.Name}.", waiting: false);
         SetStatus($"Couldn't reconnect to {s.Inst.Name}.");
@@ -4352,6 +4406,22 @@ internal sealed class MainForm : Form
 
     private async Task RenewAsync()
     {
+        // _renewing blocks Sign in, Sign out and connecting while it's set: an exception must never leave it on
+        try { await RenewCoreAsync(); }
+        catch (Exception ex)
+        {
+            Log.Write("Background renewal failed: " + ex);
+            _renewFailedAt = DateTime.Now;
+            SetStatus("Couldn't renew your AWS sign-in automatically. Click Sign in when you need to connect to another server.");
+        }
+        finally
+        {
+            if (_renewing) { _renewing = false; UpdateAuthDisplay(); }
+        }
+    }
+
+    private async Task RenewCoreAsync()
+    {
         _renewing = true;
         string profile = Profile;
         ShowAuth("Status: Renewing sign-in ...", Tone.Warn, "Renewing your AWS sign-in in the background.");
@@ -4398,6 +4468,12 @@ internal sealed class MainForm : Form
         _lastAuthCheck = DateTime.Now;
         _authArn = string.IsNullOrEmpty(arn) ? null : arn;
         if (_authArn != null) _signedOutByUser = false; // signed in again (Sign in, or connecting)
+        if (_authArn != null && !_settings.SignedInProfiles.Contains(Profile))
+        {
+            // saved at once: if Switchboard crashes, the next start's clean-up signs this profile out too
+            _settings.SignedInProfiles.Add(Profile);
+            _settings.Save();
+        }
         _authError = _authArn == null && !string.IsNullOrEmpty(error) && !LoginPattern.IsMatch(error) ? error : null;
         _authExpiry = _authArn != null ? Aws.CredentialExpiry(Profile) : null;
         UpdateAuthDisplay();
@@ -4923,8 +4999,9 @@ internal sealed class MainForm : Form
             }
             if (f.WithProfiles && file.AwsProfiles != null)
             {
-                Backup.ApplyAwsSections(file.AwsProfiles);
+                var leftOut = Backup.ApplyAwsSections(file.AwsProfiles);
                 done.Add($"AWS profiles added or updated: {file.AwsProfiles.Count(s => !s.IsSsoSession)}");
+                if (leftOut.Count > 0) done.Add("Left out of the AWS profiles, for safety: " + string.Join("; ", leftOut));
                 await LoadProfilesAsync();
             }
             if (f.Secrets != null) done.Add($"Saved passwords: {Backup.ApplySecrets(f.Secrets)}");

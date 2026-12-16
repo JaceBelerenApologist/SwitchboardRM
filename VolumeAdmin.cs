@@ -66,12 +66,13 @@ internal static class VolumeRules
     public static bool HasIops(string type) => type is "gp3" or "io1" or "io2";
     public static bool HasThroughput(string type) => type == "gp3";
     public static int MinSize(string type) => type is "st1" or "sc1" ? 125 : type is "io1" or "io2" ? 4 : 1;
-    public static int MaxSize(string type) => type == "io2" ? 65536 : 16384;
+    // gp3 limits as raised by AWS on 26 September 2025: 64 TiB, 80,000 IOPS, 2,000 MiB/s (were 16 TiB, 16,000, 1,000)
+    public static int MaxSize(string type) => type is "io2" or "gp3" ? 65536 : 16384;
     public static (int Min, int Max) IopsRange(string type) => type switch
     {
-        "gp3" => (3000, 16000), "io1" => (100, 64000), "io2" => (100, 256000), _ => (0, 0),
+        "gp3" => (3000, 80000), "io1" => (100, 64000), "io2" => (100, 256000), _ => (0, 0),
     };
-    public static (int Min, int Max) ThroughputRange(string type) => type == "gp3" ? (125, 1000) : (0, 0);
+    public static (int Min, int Max) ThroughputRange(string type) => type == "gp3" ? (125, 2000) : (0, 0);
 
     /// <summary>What's wrong with this combination, or null if AWS will accept it.</summary>
     public static string Check(string type, int sizeGb, int iops, int throughput)

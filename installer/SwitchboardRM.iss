@@ -79,8 +79,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\output\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [InstallDelete]
-; an upgrade replaces the bundled tools completely, so nothing from an older version is left mixed in
-Type: filesandordirs; Name: "{app}\tools"
+; an upgrade replaces the bundled tools completely, so nothing from an older version is left mixed in. Only when
+; Switchboard is already in that folder: a first install into an existing folder must not delete its own "tools"
+Type: filesandordirs; Name: "{app}\tools"; Check: IsUpgrade
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
@@ -92,6 +93,11 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags
 Filename: "{app}\{#AppExe}"; Parameters: "--updated"; Flags: nowait runasoriginaluser; Check: IsAppUpdate
 
 [Code]
+function IsUpgrade: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\{#AppExe}'));
+end;
+
 function IsAppUpdate: Boolean;
 begin
   Result := ExpandConstant('{param:SBUPDATE|0}') = '1';

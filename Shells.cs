@@ -4,7 +4,14 @@ using System.Text;
 namespace SwitchboardRM;
 
 /// <summary>A local shell that can be opened in a tab.</summary>
-internal sealed record ShellInfo(string Id, string Name, string CommandLine);
+internal sealed record ShellInfo(string Id, string Name, string CommandLine, bool ViaCmd = false)
+{
+    /// <summary>
+    /// The command line with more arguments. One run through "cmd /c" is wrapped in an outer pair of quotes, which cmd
+    /// strips (so a path with &amp; or ^ in it stays one quoted path), and the arguments must go inside that pair.
+    /// </summary>
+    public string With(string args) => ViaCmd ? CommandLine[..^1] + args + "\"" : CommandLine + args;
+}
 
 /// <summary>
 /// The local shells on this PC: Command Prompt and Windows PowerShell always, plus PowerShell 7, Git Bash and WSL
@@ -87,12 +94,14 @@ internal static class Shells
                       ?? FindOnPath("claude.cmd") ?? (File.Exists(npm) ? npm : null);
         if (path == null) return null;
 
-        // a .cmd needs cmd.exe to run it; an .exe runs directly
-        string command = path.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
+        // a .cmd needs cmd.exe to run it; an .exe runs directly. cmd /c "<"path" args>": cmd removes the outer quotes
+        // and runs the rest as typed, so a folder name with & ( ) ^ in it can't break the line (see ShellInfo.With)
+        bool viaCmd = path.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase);
+        string command = viaCmd
             ? Quote(Environment.GetEnvironmentVariable("ComSpec") is { Length: > 0 } c ? c : Path.Combine(Environment.SystemDirectory, "cmd.exe")) +
-              " /c " + Quote(path)
+              " /c \"" + Quote(path) + "\""
             : Quote(path);
-        return new ShellInfo("claude-code", "Claude Code", command);
+        return new ShellInfo("claude-code", "Claude Code", command, viaCmd);
     }
 
     /// <summary>Where Claude Code keeps its conversations: one folder per working folder, one .jsonl per conversation.</summary>
@@ -107,6 +116,13 @@ internal static class Shells
     /// </summary>
     public static string ClaudeSessionArgs(string id)
     {
+        // the ID comes from tabs.json (which an imported backup can supply): only ever a real GUID on the command line
+        if (!Guid.TryParse(id, out var guid))
+        {
+            Log.Write("Claude Code: ignored a saved conversation ID that isn't a GUID");
+            return "";
+        }
+        id = guid.ToString();
         bool saved = false;
         try { saved = Directory.Exists(ClaudeProjects) && Directory.EnumerateFiles(ClaudeProjects, id + ".jsonl", SearchOption.AllDirectories).Any(); }
         catch (Exception ex) { Log.Write("Couldn't look for the Claude Code conversation: " + ex.Message); }
@@ -198,5 +214,6 @@ internal static class Shells
         }
     }
 
-    private static string Quote(string s) => s.Contains(' ') ? "\"" + s + "\"" : s;
+    // always quoted: a path without spaces can still hold characters that mean something on a command line (&, ^ ...)
+    private static string Quote(string s) => "\"" + s + "\"";
 }

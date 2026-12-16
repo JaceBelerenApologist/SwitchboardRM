@@ -25,6 +25,8 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #1c1c21; }
     cursorBlink: true,
     scrollback: 10000,
     theme: theme,
+    // links a program prints (OSC 8) go to the app, which opens web links in the default browser
+    linkHandler: { activate: (event, uri) => host.postMessage({ t: 'link', d: uri }), allowNonHttpProtocols: false },
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
@@ -118,6 +120,7 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: #1c1c21; }
     else if (m.t === 'focus') term.focus();
     else if (m.t === 'fixed') { fixed = { cols: m.cols, rows: m.rows }; refit(); }
     else if (m.t === 'fonts') loadFonts(m.fonts);
+    else if (m.t === 'paste') term.paste(m.d);
   });
 
   // fonts from Switchboard's fonts folder: the files arrive base64-encoded; once loaded, the terminal re-measures

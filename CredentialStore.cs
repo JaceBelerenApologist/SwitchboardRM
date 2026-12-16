@@ -28,30 +28,6 @@ internal static class CredentialStore
         finally { CredFree(ptr); }
     }
 
-    /// <summary>
-    /// Copy passwords saved under an older name (e.g. "AwsRdpLauncher:user" from 1.x) to this name, leaving the
-    /// originals in place. Users that already have a password here are skipped. Returns how many were copied.
-    /// </summary>
-    public static int CopyFromPrefix(string oldPrefix)
-    {
-        if (!CredEnumerate(oldPrefix + "*", 0, out int count, out IntPtr list)) return 0;
-        int copied = 0;
-        try
-        {
-            for (int i = 0; i < count; i++)
-            {
-                var c = Marshal.PtrToStructure<CREDENTIAL>(Marshal.ReadIntPtr(list, i * IntPtr.Size));
-                string user = !string.IsNullOrEmpty(c.UserName) ? c.UserName : c.TargetName.Substring(oldPrefix.Length);
-                if (string.IsNullOrWhiteSpace(user) || Exists(user)) continue;
-                string password = c.CredentialBlobSize == 0 ? "" : Marshal.PtrToStringUni(c.CredentialBlob, c.CredentialBlobSize / 2);
-                Save(user, password);
-                copied++;
-            }
-        }
-        finally { CredFree(list); }
-        return copied;
-    }
-
     /// <summary>True if a password is saved for this user (without reading the password itself).</summary>
     public static bool Exists(string user)
     {

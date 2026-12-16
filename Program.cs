@@ -30,7 +30,6 @@ internal static class Program
         }
         SingleInstance.Listen();
 
-        Migration.Run(); // 1.x (AWS RDP Launcher) -> 2.0 settings and passwords, once
         FontLoader.LoadAll(); // fonts\ next to the .exe, for this app only
 
         // SSH terminals: tell remote programs they're on an xterm-compatible, 256-colour terminal
@@ -100,14 +99,17 @@ internal sealed class StartupContext : ApplicationContext
     {
         try
         {
-            var settings = AppSettings.Load();
-            if (!settings.SignOutOnClose || string.IsNullOrWhiteSpace(settings.Profile))
+            var settings = _main.Settings;   // the main window's copy: it saves its settings later, list and all
+            var profiles = settings.SignedInProfiles.Append(settings.Profile).Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+            if (!settings.SignOutOnClose || profiles.Count == 0)
             {
                 Log.Write("The last run didn't close cleanly (sign-out on close is off, so nothing to clean up)");
                 return;
             }
             _splash.SetStatus("Cleaning up after the last session ...");
-            Log.Write("The last run didn't close cleanly: " + await Aws.SignOutAsync(settings.Profile));
+            Log.Write("The last run didn't close cleanly: " + await Aws.SignOutAllAsync(profiles));
+            settings.SignedInProfiles.Clear();
+            settings.Save();
         }
         catch (Exception ex) { Log.Write("Clean-up after the last run failed: " + ex.Message); }
     }

@@ -32,7 +32,12 @@ internal sealed class ClaudeWebHost : UserControl
     {
         _env ??= CoreWebView2Environment.CreateAsync(null,
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppInfo.DataName, "ClaudeWeb"));
-        await _web.EnsureCoreWebView2Async(await _env);
+        try { await _web.EnsureCoreWebView2Async(await _env); }
+        catch
+        {
+            _env = null;   // a failed start isn't kept for the rest of the run: the next tab tries again
+            throw;
+        }
 
         var core = _web.CoreWebView2;
         core.Settings.AreDevToolsEnabled = false;

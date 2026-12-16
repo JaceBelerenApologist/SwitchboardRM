@@ -100,6 +100,13 @@ $branch = (Invoke-Git rev-parse --abbrev-ref HEAD | Select-Object -First 1).ToSt
 Invoke-Git add -A | Out-Null
 $staged = @(Git-Raw diff --cached --name-status | Where-Object { $_ })
 $big = @(Git-Raw diff --cached --name-only --diff-filter=AM | Where-Object { $_ -and (Test-Path $_) -and (Get-Item $_).Length -gt 50MB })
+# The repository is public: never commit a certificate, private key or secrets file, even if .gitignore misses it
+$secretPattern = '(?i)(\.(pfx|p12|pem|key|snk|jks|keystore)|(^|/)\.env(\..*)?|(^|/)credentials(\.json)?|(^|/)settings\.local\.json)$'
+$secrets = @(Git-Raw diff --cached --name-only --diff-filter=AM | Where-Object { $_ -and $_ -match $secretPattern })
+if ($secrets.Count -gt 0) {
+    Invoke-Git reset -q | Out-Null
+    Stop-With ("These look like certificates, keys or secrets, and the repository is public. Move them out of the folder (or add them to .gitignore) first:`n  " + ($secrets -join "`n  "))
+}
 if ($big.Count -gt 0) {
     Invoke-Git reset -q | Out-Null
     Stop-With ("These files are over 50 MB, too big for a GitHub repository (they belong in a release download):`n  " + ($big -join "`n  "))

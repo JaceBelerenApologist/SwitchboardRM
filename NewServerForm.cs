@@ -52,7 +52,7 @@ internal sealed class NewServerForm : Form
     private readonly TextBox _name = new() { Width = ColumnWidth };
     private readonly TextBox _tags = new() { Width = ColumnWidth, Height = 64, Multiline = true, ScrollBars = ScrollBars.Vertical, AcceptsReturn = true };
     private readonly ThemedCheckBox _tagCreatedBy = new() { AutoSize = true, Margin = new Padding(0, 4, 0, 0) };
-    private readonly NumericUpDown _rootGb = new() { Minimum = 8, Maximum = 16384, Value = 30, Width = 90 };
+    private readonly NumericUpDown _rootGb = new() { Minimum = 8, Maximum = 65536, Value = 30, Width = 90 };
     private readonly ComboBox _rootType = DiskTypeBox();
     private readonly ThemedCheckBox _encrypted = new() { Text = "Encrypt the disks", AutoSize = true, Checked = true, Margin = new Padding(0, 8, 0, 0) };
     private readonly FlowLayoutPanel _dataDisks = new() { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Margin = new Padding(0) };
@@ -507,7 +507,7 @@ internal sealed class NewServerForm : Form
 
     private void AddDataDisk(DiskSpec disk)
     {
-        var size = new NumericUpDown { Minimum = 1, Maximum = 16384, Value = Math.Clamp(disk.SizeGb, 1, 16384), Width = 90 };
+        var size = new NumericUpDown { Minimum = 1, Maximum = 65536, Value = Math.Clamp(disk.SizeGb, 1, 65536), Width = 90 };
         var type = DiskTypeBox();
         Select(type, disk.Type);
         var remove = new Button { Text = "Remove", AutoSize = true, Margin = new Padding(8, 0, 0, 0) };

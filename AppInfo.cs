@@ -11,8 +11,6 @@ internal static class AppInfo
     public const string DataName = "SwitchboardRM";
     /// <summary>The GitHub repository releases come from (owner/name), for update checks.</summary>
     public const string Repo = "JaceBelerenApologist/SwitchboardRM";
-    /// <summary>What versions before 2.0 (AWS RDP Launcher) used. Only read, to move data across.</summary>
-    public const string OldDataName = "AwsRdpLauncher";
 
     private static Assembly Asm => Assembly.GetExecutingAssembly();
 

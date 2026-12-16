@@ -22,7 +22,7 @@ internal sealed class PseudoConsole : IDisposable
     private IntPtr _hpc;
     private bool _usesConpty;   // created by conpty.dll: resized and closed by it too
     private IntPtr _process;
-    private IntPtr _thread;
+    private readonly object _handles = new();   // the pseudo-console and process handles are freed under this lock
     private FileStream _input;
     private FileStream _output;
     private readonly Decoder _decoder = new UTF8Encoding(false).GetDecoder();
@@ -97,7 +97,7 @@ internal sealed class PseudoConsole : IDisposable
                 _process = pi.hProcess;
                 ProcessJob.Add(pi.hProcess);   // ends with Switchboard, even if it crashes
                 ResumeThread(pi.hThread);
-                _thread = pi.hThread;
+                CloseHandle(pi.hThread);   // not needed once it's running
             }
             finally
             {
@@ -142,10 +142,13 @@ internal sealed class PseudoConsole : IDisposable
     {
         WaitForSingleObject(_process, INFINITE);
         GetExitCodeProcess(_process, out int code);
-        // closing the pseudo-console flushes the last output and ends ReadLoop
-        var hpc = Interlocked.Exchange(ref _hpc, IntPtr.Zero);
+        // closing the pseudo-console flushes the last output and ends ReadLoop. Taken under the lock, so a resize
+        // can't be using the handle as it's freed (the close itself runs outside it: it may wait for the console host)
+        IntPtr hpc;
+        lock (_handles) { hpc = _hpc; _hpc = IntPtr.Zero; }
         if (hpc != IntPtr.Zero) Close(hpc);
         _onExit?.Invoke(code);
+        lock (_handles) { CloseHandle(_process); _process = IntPtr.Zero; }
     }
 
     /// <summary>Send keystrokes / pasted text (as typed in the terminal).</summary>
@@ -163,10 +166,14 @@ internal sealed class PseudoConsole : IDisposable
 
     public void Resize(int cols, int rows)
     {
-        var hpc = _hpc;
-        if (hpc == IntPtr.Zero || cols <= 0 || rows <= 0) return;
-        if (_usesConpty && Conpty.Value is { } conpty) conpty.Resize(hpc, Size(cols, rows));
-        else ResizePseudoConsole(hpc, Size(cols, rows));
+        if (cols <= 0 || rows <= 0) return;
+        lock (_handles)
+        {
+            var hpc = _hpc;
+            if (hpc == IntPtr.Zero) return;
+            if (_usesConpty && Conpty.Value is { } conpty) conpty.Resize(hpc, Size(cols, rows));
+            else ResizePseudoConsole(hpc, Size(cols, rows));
+        }
     }
 
     public void Dispose()
@@ -177,8 +184,8 @@ internal sealed class PseudoConsole : IDisposable
         // console host could need that thread while the thread waited for it: both waited for ever, and Switchboard
         // hung on exit (window gone, tray icon dead). So it's closed on a background thread, and the program is ended
         // if it's still running a few seconds later. The caller never waits.
-        var hpc = Interlocked.Exchange(ref _hpc, IntPtr.Zero);
-        var process = _process;
+        IntPtr hpc;
+        lock (_handles) { hpc = _hpc; _hpc = IntPtr.Zero; }
         Task.Run(() =>
         {
             if (hpc != IntPtr.Zero)
@@ -187,10 +194,11 @@ internal sealed class PseudoConsole : IDisposable
                 if (!close.Wait(TimeSpan.FromSeconds(3)))
                     Log.Write("Terminal: closing the console took more than 3 seconds; ending its program");
             }
-            if (process != IntPtr.Zero && WaitForSingleObject(process, 0) != 0) TerminateProcess(process, 1);
+            // the wait thread closes the process handle once the program has ended, under the same lock
+            lock (_handles)
+                if (_process != IntPtr.Zero && WaitForSingleObject(_process, 0) != 0) TerminateProcess(_process, 1);
             try { _input?.Dispose(); } catch { }
             try { _output?.Dispose(); } catch { }
-            // the wait thread may still be using the process handle; leave the two handles to process exit
         });
     }
 
@@ -218,6 +226,9 @@ internal sealed class PseudoConsole : IDisposable
 
     [DllImport("kernel32.dll")]
     private static extern uint ResumeThread(IntPtr thread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
     private const int PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016;
     private const uint INFINITE = 0xFFFFFFFF;
 

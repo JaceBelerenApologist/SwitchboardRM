@@ -26,22 +26,44 @@ on:
         type: boolean
         default: false
 
+# read-only unless a job needs more: pull requests (which run the branch's own build code) never get write access
 permissions:
-  contents: write   # creating the release (and its tag)
+  contents: read
 
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build:
+  # pull requests: compile only, read-only token, no environment, no secrets
+  compile:
+    if: github.event_name == 'pull_request'
     runs-on: windows-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Compile
+        shell: pwsh
+        run: dotnet publish SwitchboardRM.csproj -c Release
+
+  build:
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    permissions:
+      contents: write   # creating the release (and its tag)
     # main gets the "release" environment, which holds the signing secrets; nothing else gets an environment
     environment: ${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && 'release' || '' }}
     env:
       SIGN: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       BUNDLE: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.bundle) }}
-      RELEASE: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.release) }}
+      # only main may release: other branches aren't signed, and a release must never go out unsigned
+      RELEASE: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release)) }}
 
     steps:
       - name: Get the code
@@ -62,6 +84,9 @@ jobs:
           "version=$v" >> $env:GITHUB_OUTPUT
           Write-Host "Building version $v (bundle tools: $env:BUNDLE, release: $env:RELEASE)"
           if ($env:RELEASE -eq 'true' -and $env:BUNDLE -ne 'true') { throw 'A release needs the tools bundled: tick both boxes' }
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.release }}' -eq 'true' -and $env:RELEASE -ne 'true') {
+            throw 'Releases are published only from main (other branches are not signed): run this from main to release'
+          }
 
       - name: Will this build publish a release?
         id: plan
@@ -160,6 +185,18 @@ jobs:
           }
           Write-Host ('Bundle OK: {0:N0} MB' -f ((Get-ChildItem output -Recurse -File | Measure-Object Length -Sum).Sum / 1MB))
 
+      # its own step, before the signing certificate is on disk: nothing it installs runs alongside the secrets
+      - name: Make sure Inno Setup is installed
+        if: env.BUNDLE == 'true'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            Write-Host 'Installing Inno Setup ...'
+            choco install innosetup -y --no-progress | Out-Null
+          }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup isn't available on the build machine" }
+
       - name: Build the installer
         if: env.BUNDLE == 'true'
         shell: pwsh
@@ -169,12 +206,6 @@ jobs:
         run: |
           $v = '${{ steps.version.outputs.version }}'
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            Write-Host 'Installing Inno Setup ...'
-            choco install innosetup -y --no-progress | Out-Null
-          }
-          if (-not (Test-Path $iscc)) { throw "Inno Setup isn't available on the build machine" }
-
           $isccArgs = @('/Q', "/DAppVersion=$v")
           $pfx = Join-Path $env:RUNNER_TEMP 'installer-signing.pfx'
           try {
@@ -233,6 +264,10 @@ jobs:
           $tag = "v$v"
           $zip = "SwitchboardRM-$v.zip"
           $setup = "installer-output\SwitchboardRM-Setup-$v.exe"
+          if ($env:SIGN -ne 'true') { throw 'This build is not signed: a release is never published unsigned' }
+          foreach ($f in @('output\SwitchboardRM.exe', $setup)) {
+            if ((Get-AuthenticodeSignature $f).SignerCertificate -eq $null) { throw "$f is not signed: not publishing" }
+          }
 
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {

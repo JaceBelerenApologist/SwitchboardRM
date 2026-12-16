@@ -22,6 +22,8 @@ internal sealed class TerminateForm : Form
         _profile = profile;
         _region = region;
         _instanceId = instanceId;
+        // a server without a Name tag is confirmed by its instance ID: an empty name would be "confirmed" by a space
+        name = string.IsNullOrWhiteSpace(name) ? instanceId : name.Trim();
         _name = name;
         Text = $"Terminate {name}";
         if (AppIcon.Icon != null) Icon = AppIcon.Icon;

@@ -124,10 +124,24 @@ internal static class Updater
         return (false, false);
     }
 
-    /// <summary>Download the setup to a temporary file and check it. Returns its path; throws with the reason if a check fails.</summary>
-    public static async Task<string> DownloadAsync(UpdateInfo update, IProgress<int> percent, CancellationToken ct)
+    /// <summary>
+    /// Download the setup and check it. Returns it held open (no other program may change or delete it) until RunSetup
+    /// starts it, so the file that was checked is the file that runs; throws with the reason if a check fails. It goes
+    /// in a new folder with a random name, and anything downloaded is deleted if the download or a check fails.
+    /// </summary>
+    public static async Task<FileStream> DownloadAsync(UpdateInfo update, IProgress<int> percent, CancellationToken ct)
     {
-        string path = Path.Combine(Path.GetTempPath(), $"SwitchboardRM-Setup-{update.Version}.exe");
+        // earlier updates' downloads (their setups have long finished), and the fixed-name file versions before 3.32.2 used
+        foreach (var old in Directory.EnumerateDirectories(Path.GetTempPath(), "SwitchboardRM-update-*"))
+            try { Directory.Delete(old, recursive: true); } catch { /* still in use */ }
+        foreach (var old in Directory.EnumerateFiles(Path.GetTempPath(), "SwitchboardRM-Setup-*.exe"))
+            try { File.Delete(old); } catch { }
+        string folder = Path.Combine(Path.GetTempPath(), "SwitchboardRM-update-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        string path = Path.Combine(folder, $"SwitchboardRM-Setup-{update.Version}.exe");
+        FileStream held = null;
+        try
+        {
         using (var response = await Http.GetAsync(update.SetupUrl, HttpCompletionOption.ResponseHeadersRead, ct))
         {
             response.EnsureSuccessStatusCode();
@@ -146,42 +160,47 @@ internal static class Updater
             }
         }
 
-        try
-        {
+            // held from here on: readable (the checks, and Windows starting it), but not writable or deletable
+            held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             long length = new FileInfo(path).Length;
             if (update.SetupSize > 0 && length != update.SetupSize)
                 throw new InvalidOperationException($"the download is {length:N0} bytes instead of {update.SetupSize:N0}");
             if (update.SetupSha256.Length > 0)
             {
-                await using var file = File.OpenRead(path);
-                string actual = Convert.ToHexString(await SHA256.HashDataAsync(file, ct));
+                held.Position = 0;
+                string actual = Convert.ToHexString(await SHA256.HashDataAsync(held, ct));
                 if (!actual.Equals(update.SetupSha256, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("the download's checksum doesn't match the release");
             }
             string problem = SignatureProblem(path);
             if (problem != null) throw new InvalidOperationException(problem);
-            return path;
+            return held;
         }
         catch
         {
-            try { File.Delete(path); } catch { }
+            held?.Dispose();
+            try { Directory.Delete(folder, recursive: true); } catch { }
             throw;
         }
     }
 
     /// <summary>
     /// Null if the setup's signature is intact and from the same publisher as this running copy; otherwise why not.
-    /// "Same publisher" compares the certificates' subject and issuer, so a renewed certificate still matches. The CA
-    /// not being trusted on this PC is accepted (expected outside the organisation); a missing, broken or tampered
-    /// signature isn't.
+    /// Names alone prove nothing (anyone can make a certificate authority with any name), so "same publisher" means:
+    /// - If this PC trusts this copy's signature (the organisation's own PCs, or a publicly trusted certificate), the
+    ///   setup must be fully trusted too, with the same subject, and issued by the same certificate authority: the same
+    ///   CA key (a renewed certificate from the same CA still matches).
+    /// - Otherwise (the CA isn't known on this PC, and the signature doesn't include it), the setup must be signed with
+    ///   the same key as this copy. A new signing key then needs one manual install from the release page.
     /// </summary>
-    public static string SignatureProblem(string setup)
+    public static string SignatureProblem(string setup, string mineFile = null)
     {
+        mineFile ??= Environment.ProcessPath!;
         // CreateFromSignedFile is marked obsolete (SYSLIB0057), but it's still the only built-in way to read the signer
         // certificate of a signed .exe; its suggested replacement, X509CertificateLoader, only reads certificate files.
 #pragma warning disable SYSLIB0057
         X509Certificate2 mine;
-        try { mine = new X509Certificate2(X509Certificate.CreateFromSignedFile(Environment.ProcessPath!)); }
+        try { mine = new X509Certificate2(X509Certificate.CreateFromSignedFile(mineFile)); }
         catch { return "this copy of Switchboard isn't signed, so there's nothing to check the update's signature against"; }
 
         X509Certificate2 theirs;
@@ -193,19 +212,65 @@ internal static class Updater
         bool intact = result is 0 or CERT_E_UNTRUSTEDROOT or CERT_E_CHAINING;
         if (!intact) return $"the downloaded setup's signature isn't valid (0x{result:X8})";
 
-        if (!string.Equals(mine.Subject, theirs.Subject, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(mine.Issuer, theirs.Issuer, StringComparison.OrdinalIgnoreCase))
-            return $"the downloaded setup is signed by \"{theirs.GetNameInfo(X509NameType.SimpleName, false)}\", not by this copy's publisher";
+        string notSame = $"the downloaded setup is signed by \"{theirs.GetNameInfo(X509NameType.SimpleName, false)}\", not by this copy's publisher";
+        if (!string.Equals(mine.Subject, theirs.Subject, StringComparison.OrdinalIgnoreCase)) return notSame;
+
+        if (VerifyFile(mineFile) == 0)
+        {
+            if (result != 0) return "the downloaded setup's signature isn't trusted on this PC, though this copy's is";
+            var myCa = IssuerKeys(mine);
+            var theirCa = IssuerKeys(theirs);
+            if (myCa.Count == 0 || theirCa.Count == 0) return "couldn't confirm who issued the downloaded setup's certificate";
+            if (!SameKey(myCa[0], theirCa[0]) && !SameKey(myCa[^1], theirCa[^1])) return notSame + " (a different certificate authority)";
+            return null;
+        }
+
+        if (!SameKey(mine.GetPublicKey(), theirs.GetPublicKey()))
+            return "the downloaded setup is signed with a different key from this copy's, and this PC can't confirm the " +
+                   "certificate authority: install it yourself from the release page";
         return null;
     }
 
-    /// <summary>Run the setup silently in this copy's scope. It closes Switchboard, updates it and starts it again.</summary>
-    public static void RunSetup(string setup, bool allUsers)
+    /// <summary>
+    /// The public keys of the authorities above a certificate, from the issuing CA (first) to the root (last), as this
+    /// PC's certificate stores give them. Empty if the chain can't be built or a signature in it doesn't check out.
+    /// </summary>
+    private static List<byte[]> IssuerKeys(X509Certificate2 cert)
     {
-        Log.Write($"Updating: running {Path.GetFileName(setup)} ({(allUsers ? "all users" : "this user")})");
-        Process.Start(new ProcessStartInfo(setup,
-            $"/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS {(allUsers ? "/ALLUSERS" : "/CURRENTUSER")} /SBUPDATE=1")
-        { UseShellExecute = true });
+        using var chain = new X509Chain();
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;   // internal CAs often can't be reached from outside
+        chain.ChainPolicy.VerificationFlags = X509VerificationFlags.IgnoreNotTimeValid;   // timestamped: may have expired since
+        chain.Build(cert);
+        var keys = new List<byte[]>();
+        foreach (var element in chain.ChainElements)
+        {
+            if (element.ChainElementStatus.Any(st => st.Status is X509ChainStatusFlags.NotSignatureValid
+                    or X509ChainStatusFlags.UntrustedRoot or X509ChainStatusFlags.PartialChain)) return new List<byte[]>();
+            if (element.Certificate.RawData.AsSpan().SequenceEqual(cert.RawData)) continue;   // the signer itself
+            keys.Add(element.Certificate.GetPublicKey());
+        }
+        return keys;
+    }
+
+    private static bool SameKey(byte[] a, byte[] b) => a != null && b != null && a.AsSpan().SequenceEqual(b);
+
+    /// <summary>
+    /// Run the checked setup silently in this copy's scope. It closes Switchboard, updates it and starts it again. For
+    /// an all-users install Windows asks for permission here, before Switchboard closes: declining throws
+    /// (Win32Exception 1223), so Switchboard stays open. The file stays held until the setup has started.
+    /// </summary>
+    public static void RunSetup(FileStream setup, bool allUsers)
+    {
+        using (setup)
+        {
+            string path = setup.Name;
+            Log.Write($"Updating: running {Path.GetFileName(path)} ({(allUsers ? "all users" : "this user")})");
+            var psi = new ProcessStartInfo(path,
+                $"/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS {(allUsers ? "/ALLUSERS" : "/CURRENTUSER")} /SBUPDATE=1")
+            { UseShellExecute = true };
+            if (allUsers) psi.Verb = "runas";
+            Process.Start(psi);
+        }
     }
 
     // ------------------------------------------------------------------ WinVerifyTrust

@@ -33,11 +33,18 @@ internal sealed class InsideRunner
     /// <summary>Runs a script body (see InsideScripts) and returns its decoded output.</summary>
     public async Task<string> RunAsync(string body, CancellationToken ct, int timeoutSeconds = 600, string secret = null)
     {
-        string prelude = "";
-        if (secret != null) prelude = await SecretPreludeAsync(secret, ct);
+        string prelude = "", key = null;
+        if (secret != null) (prelude, key) = await SecretPreludeAsync(secret, ct);
         string token = Guid.NewGuid().ToString("N");
         string script = Windows ? WindowsWrap(prelude + body, token) : LinuxWrap(prelude + body, token);
-        string output = await ServerAdmin.RunScriptAsync(_profile, _region, _instanceId, Windows, script, ct, timeoutSeconds);
+        string output;
+        try { output = await ServerAdmin.RunScriptAsync(_profile, _region, _instanceId, Windows, script, ct, timeoutSeconds); }
+        catch
+        {
+            // cancelled or failed: the command may never have reached the part that deletes the one-off key
+            if (key != null) CleanUpLater(KeyCleanup(Windows, key), "one-off key");
+            throw;
+        }
         return await DecodeAsync(output, token, ct);
     }
 
@@ -59,6 +66,8 @@ internal sealed class InsideRunner
         int colon = rest.IndexOf(':');
         int chunks = int.Parse(rest[..colon]);
         var all = new StringBuilder(FirstToken(rest[(colon + 1)..]));
+        try
+        {
         for (int i = 1; i < chunks; i++)
         {
             bool last = i == chunks - 1;
@@ -68,6 +77,15 @@ internal sealed class InsideRunner
                 : $"tail -c +{(long)i * Chunk + 1} /tmp/sbrm-{token} | head -c {Chunk}" + (last ? $"; rm -f /tmp/sbrm-{token}" : "");
             string part = await ServerAdmin.RunScriptAsync(_profile, _region, _instanceId, Windows, fetch, ct, 120);
             all.Append(FirstToken(part));
+        }
+        }
+        catch
+        {
+            // only the last fetch deletes the output file: don't leave it on the server when a fetch fails or is cancelled
+            CleanUpLater(Windows
+                ? $"Remove-Item -LiteralPath (Join-Path $env:windir 'Temp\\sbrm-{token}.txt') -Force -ErrorAction SilentlyContinue"
+                : $"rm -f /tmp/sbrm-{token}", "output file");
+            throw;
         }
         return Unzip(all.ToString());
     }
@@ -93,9 +111,11 @@ internal sealed class InsideRunner
     /// <summary>The public half of a one-off key made on the server (Windows: RSA XML; Linux: PEM).</summary>
     private static string NewKeyScript(bool windows, string key) => windows ? WindowsNewKey(key) : LinuxNewKey(key);
 
-    private async Task<string> SecretPreludeAsync(string secret, CancellationToken ct)
+    private async Task<(string Prelude, string Key)> SecretPreludeAsync(string secret, CancellationToken ct)
     {
         string key = Guid.NewGuid().ToString("N");
+        try
+        {
         string publicKey = (await RunAsync(NewKeyScript(Windows, key), ct, 120)).Trim();
         byte[] cipher;
         using (var rsa = RSA.Create())
@@ -114,8 +134,28 @@ internal sealed class InsideRunner
             }
             cipher = rsa.Encrypt(Encoding.UTF8.GetBytes(secret), RSAEncryptionPadding.Pkcs1);
         }
-        return SecretPrelude(Windows, key, Convert.ToBase64String(cipher));
+        return (SecretPrelude(Windows, key, Convert.ToBase64String(cipher)), key);
+        }
+        catch
+        {
+            CleanUpLater(KeyCleanup(Windows, key), "one-off key");   // made (or maybe made) but never going to be used
+            throw;
+        }
     }
+
+    /// <summary>Deletes a one-off key if it's still there (harmless if the command already did).</summary>
+    private static string KeyCleanup(bool windows, string key) => windows
+        ? "$c = New-Object Security.Cryptography.CspParameters; $c.KeyContainerName = 'SwitchboardRM-" + key + "'; " +
+          "$c.Flags = [Security.Cryptography.CspProviderFlags]'UseMachineKeyStore, UseExistingKey'; " +
+          "try { $r = New-Object Security.Cryptography.RSACryptoServiceProvider($c); $r.PersistKeyInCsp = $false; $r.Clear() } catch { }"
+        : $"rm -f /tmp/.sbrm-{key}.pem";
+
+    /// <summary>Best-effort clean-up on the server after a failure, in the background (never cancelled, never throws).</summary>
+    private void CleanUpLater(string script, string what) => _ = Task.Run(async () =>
+    {
+        try { await ServerAdmin.RunScriptAsync(_profile, _region, _instanceId, Windows, script, CancellationToken.None, 120); }
+        catch (Exception ex) { Log.Write($"Inside the server: couldn't remove a leftover {what} on {_instanceId}: {ex.Message}"); }
+    });
 
     /// <summary>Script lines that decrypt the password into $sbSecret / $sb_secret and delete the one-off key.</summary>
     private static string SecretPrelude(bool windows, string key, string b64)
@@ -126,12 +166,12 @@ internal sealed class InsideRunner
               $sbCsp.KeyContainerName = 'SwitchboardRM-{{key}}'
               $sbCsp.Flags = [Security.Cryptography.CspProviderFlags]'UseMachineKeyStore, UseExistingKey'
               $sbRsa = New-Object Security.Cryptography.RSACryptoServiceProvider($sbCsp)
-              $sbSecret = [Text.Encoding]::UTF8.GetString($sbRsa.Decrypt([Convert]::FromBase64String('{{b64}}'), $false))
-              $sbRsa.PersistKeyInCsp = $false; $sbRsa.Clear()
+              try { $sbSecret = [Text.Encoding]::UTF8.GetString($sbRsa.Decrypt([Convert]::FromBase64String('{{b64}}'), $false)) }
+              finally { $sbRsa.PersistKeyInCsp = $false; $sbRsa.Clear() }   # the key goes even if decrypting fails
 
               """
             : $$"""
-              sb_secret=$(printf '%s' '{{b64}}' | base64 -d | openssl pkeyutl -decrypt -inkey /tmp/.sbrm-{{key}}.pem 2>/dev/null)
+              sb_secret=$(printf '%s' '{{b64}}' | base64 -d | openssl pkeyutl -decrypt -inkey /tmp/.sbrm-{{key}}.pem 2>/dev/null || true)
               rm -f /tmp/.sbrm-{{key}}.pem
               if [ -z "$sb_secret" ]; then echo "The password couldn't be decrypted on the server." >&2; return 1; fi
 

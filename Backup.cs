@@ -67,6 +67,7 @@ internal static class Backup
     {
         nameof(AppSettings.WindowBounds), nameof(AppSettings.WindowMaximized), nameof(AppSettings.LastUpdateCheck),
         nameof(AppSettings.SkippedVersion), nameof(AppSettings.TrayHintShown), nameof(AppSettings.Profile),
+        nameof(AppSettings.SignedInProfiles),
     };
 
     /// <summary>Keys that hold AWS credentials: never exported, even if someone keeps them in ~/.aws/config.</summary>
@@ -144,15 +145,41 @@ internal static class Backup
         return list.Where(s => s.Values.Count > 0).ToList();
     }
 
-    /// <summary>Add or update these profiles and SSO sessions in ~/.aws/config (a backup of the file is made first).</summary>
-    public static int ApplyAwsSections(IEnumerable<AwsSection> sections)
+    /// <summary>
+    /// Settings that make AWS tools run a program. An export from Switchboard never needs to bring one, and a file
+    /// someone else gives you could use it to run anything the next time the profile is used.
+    /// </summary>
+    private static readonly HashSet<string> RunsAProgram = new(StringComparer.OrdinalIgnoreCase) { "credential_process" };
+
+    /// <summary>
+    /// Add or update these profiles and SSO sessions in ~/.aws/config (a backup of the file is made first). Returns
+    /// what was left out: settings that would run a program, and sections or values with line breaks or brackets
+    /// (they would add lines of their own to the file).
+    /// </summary>
+    public static List<string> ApplyAwsSections(IEnumerable<AwsSection> sections)
     {
+        var skipped = new List<string>();
         var list = sections.ToList();
-        if (list.Count == 0) return 0;
+        if (list.Count == 0) return skipped;
         if (File.Exists(Aws.ConfigPath)) File.Copy(Aws.ConfigPath, Aws.ConfigPath + ".switchboard-backup", overwrite: true);
         foreach (var s in list)
-            Aws.SetSectionValues(s.Header, s.Values.Where(kv => !SecretKeys.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value));
-        return list.Count;
+        {
+            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in s.Values)
+            {
+                if (SecretKeys.Contains(kv.Key)) continue;
+                if (RunsAProgram.Contains(kv.Key)) { skipped.Add($"[{s.Header}] {kv.Key} (it runs a program)"); continue; }
+                values[kv.Key] = kv.Value;
+            }
+            try { Aws.SetSectionValues(s.Header, values); }
+            catch (ArgumentException ex)
+            {
+                skipped.Add($"[{s.Header}]: {ex.Message}");
+                Log.Write($"Import: skipped AWS section [{s.Header}]: {ex.Message}");
+            }
+        }
+        foreach (var what in skipped) Log.Write("Import: left out " + what);
+        return skipped;
     }
 
     // ---------------------------------------------------------------- passwords
@@ -208,7 +235,8 @@ internal static class Backup
     public static List<SavedSecret> DecryptSecrets(string blobJson, string password)
     {
         var blob = JsonSerializer.Deserialize<EncryptedBlob>(blobJson) ?? throw new InvalidDataException("The saved passwords are unreadable.");
-        if (blob.Cipher != "AES-256-GCM" || blob.Kdf != "PBKDF2-SHA256" || blob.Iterations < 1)
+        // The count comes from the file: an absurd one (damaged or crafted file) would freeze the import for hours
+        if (blob.Cipher != "AES-256-GCM" || blob.Kdf != "PBKDF2-SHA256" || blob.Iterations < 1 || blob.Iterations > 10_000_000)
             throw new InvalidDataException("The saved passwords use an encryption this version doesn't know.");
         byte[] cipher = Convert.FromBase64String(blob.Data), plain = new byte[cipher.Length];
         byte[] key = Rfc2898DeriveBytes.Pbkdf2(password, Convert.FromBase64String(blob.Salt), blob.Iterations, HashAlgorithmName.SHA256, 32);

@@ -191,7 +191,7 @@ internal sealed class AddDisksForm : Form
             Gib = new NumericUpDown { Width = 90, Minimum = 1, Maximum = 65536, Value = previous != null ? previous.Gib.Value : 100, ThousandsSeparator = true, Margin = new Padding(0, 2, 8, 2) },
             Kind = new ComboBox { Width = 80, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(0, 2, 8, 2) },
             Iops = new NumericUpDown { Width = 90, Minimum = 0, Maximum = 256000, Increment = 500, Value = 3000, ThousandsSeparator = true, Margin = new Padding(0, 2, 8, 2) },
-            Mbps = new NumericUpDown { Width = 76, Minimum = 0, Maximum = 1000, Increment = 25, Value = 125, Margin = new Padding(0, 2, 8, 2) },
+            Mbps = new NumericUpDown { Width = 76, Minimum = 0, Maximum = 2000, Increment = 25, Value = 125, Margin = new Padding(0, 2, 8, 2) },
             Cost = new Label { AutoSize = true, MinimumSize = new Size(80, 0), Margin = new Padding(0, 6, 8, 2) },
             Remove = new Button { Text = "×", Width = 30, Height = 26, Margin = new Padding(0, 2, 8, 2) },
             Status = new Label { AutoSize = true, UseMnemonic = false, MaximumSize = new Size(240, 0), Margin = new Padding(0, 6, 0, 2) },

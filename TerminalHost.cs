@@ -43,6 +43,8 @@ internal sealed class TerminalHost : UserControl
     private readonly object _gate = new();
 
     private static Task<CoreWebView2Environment> _env;
+    private bool _pageStarted;   // the terminal page's own load has begun: any other navigation is refused
+    private string _pageSource;  // where that page lives: only it may talk to the app
 
     public TerminalHost()
     {
@@ -58,7 +60,21 @@ internal sealed class TerminalHost : UserControl
         // one browser environment for every terminal tab, with its data kept in %LOCALAPPDATA%
         _env ??= CoreWebView2Environment.CreateAsync(null,
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppInfo.DataName, "WebView2"));
-        await _web.EnsureCoreWebView2Async(await _env);
+        try { await _web.EnsureCoreWebView2Async(await _env); }
+        catch
+        {
+            _env = null;   // a failed start isn't kept for the rest of the run: the next tab tries again
+            throw;
+        }
+        // Nothing may replace the terminal page: a file or link dropped on the tab used to navigate to it, leaving the
+        // shell running under a page that could type into it (see OnMessage). Links open in the default browser.
+        _web.AllowExternalDrop = false;
+        _web.CoreWebView2.NavigationStarting += (_, e) =>
+        {
+            if (_pageStarted) { e.Cancel = true; return; }
+            _pageStarted = true;
+        };
+        _web.CoreWebView2.NewWindowRequested += (_, e) => { e.Handled = true; OpenLink(e.Uri); };
 
         var s = _web.CoreWebView2.Settings;
         s.AreDefaultContextMenusEnabled = false;
@@ -162,6 +178,14 @@ internal sealed class TerminalHost : UserControl
 
     private void OnMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
+        // only the terminal page itself may type into the session or use the clipboard
+        // (no other page can load, so the first message is the terminal page's own; the check is a second line of defence)
+        _pageSource ??= e.Source;
+        if (!string.Equals(e.Source, _pageSource, StringComparison.Ordinal))
+        {
+            Log.Write("Terminal: ignored a message from " + e.Source);
+            return;
+        }
         try
         {
             using var doc = JsonDocument.Parse(e.WebMessageAsJson);
@@ -214,11 +238,30 @@ internal sealed class TerminalHost : UserControl
                     break;
 
                 case "paste":
-                    if (Clipboard.ContainsText() && !_ended) _pty?.Write(Clipboard.GetText().Replace("\r\n", "\r"));
+                    // through the terminal's own paste, which marks it as a paste (bracketed paste), so a shell doesn't
+                    // run a multi-line paste line by line as it arrives
+                    if (Clipboard.ContainsText() && !_ended)
+                        _web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { t = "paste", d = Clipboard.GetText() }));
+                    break;
+
+                case "link":
+                    OpenLink(m.GetProperty("d").GetString());
                     break;
             }
         }
         catch (Exception ex) { Log.Write("Terminal message: " + ex.Message); }
+    }
+
+    /// <summary>A link from the terminal (printed by a program): web links open in the default browser, nothing else.</summary>
+    private static void OpenLink(string uri)
+    {
+        if (!Uri.TryCreate(uri, UriKind.Absolute, out var u) || (u.Scheme != Uri.UriSchemeHttps && u.Scheme != Uri.UriSchemeHttp))
+        {
+            Log.Write("Terminal: didn't open a link that isn't a web address: " + uri);
+            return;
+        }
+        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true }); }
+        catch (Exception ex) { Log.Write("Terminal: couldn't open " + u.AbsoluteUri + ": " + ex.Message); }
     }
 
     private void RunCommand(string commandLine)

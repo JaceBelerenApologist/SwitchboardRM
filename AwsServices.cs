@@ -106,7 +106,7 @@ internal static class Aws
                 string line = raw.Trim();
                 if (line.StartsWith('[') && line.EndsWith(']'))
                 {
-                    inSection = string.Equals(line[1..^1].Trim(), section, StringComparison.OrdinalIgnoreCase);
+                    inSection = SameHeader(line[1..^1].Trim(), section);
                     continue;
                 }
                 if (!inSection) continue;
@@ -205,8 +205,7 @@ internal static class Aws
                 string line = raw.Trim();
                 if (line.StartsWith('[') && line.EndsWith(']'))
                 {
-                    inSection = System.Text.RegularExpressions.Regex.Replace(line[1..^1].Trim(), @"\s+", " ")
-                        .Equals(header, StringComparison.OrdinalIgnoreCase);
+                    inSection = SameHeader(System.Text.RegularExpressions.Regex.Replace(line[1..^1].Trim(), @"\s+", " "), header);
                     continue;
                 }
                 if (!inSection) continue;
@@ -243,15 +242,36 @@ internal static class Aws
             if (line.StartsWith('[') && line.EndsWith(']'))
             {
                 string inner = System.Text.RegularExpressions.Regex.Replace(line[1..^1].Trim(), @"\s+", " ");
-                skipping = inner.Equals(header, StringComparison.OrdinalIgnoreCase);
+                skipping = SameHeader(inner, header);
                 if (skipping) { removed++; continue; }
             }
             if (!skipping) kept.Add(raw);
         }
         if (removed == 0) return 0;
         File.Copy(path, path + ".switchboard-backup", overwrite: true);
-        File.WriteAllLines(path, kept);
+        WriteFileSafely(path, kept);
         return removed;
+    }
+
+    /// <summary>SignOutAsync for several profiles (each once; SSO once for all). Never throws; returns a log line.</summary>
+    public static async Task<string> SignOutAllAsync(IEnumerable<string> profiles)
+    {
+        var done = new List<string>();
+        bool ssoDone = false;   // "aws sso logout" signs out of every SSO session at once
+        foreach (var p in profiles.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.Ordinal))
+        {
+            try
+            {
+                if (IsSsoProfile(Name(p)))
+                {
+                    if (ssoDone) continue;
+                    ssoDone = true;
+                }
+                done.Add(await SignOutAsync(p));
+            }
+            catch (Exception ex) { done.Add($"couldn't sign {p} out: {ex.Message}"); }
+        }
+        return done.Count == 0 ? "no profiles to sign out" : string.Join("; ", done);
     }
 
     /// <summary>
@@ -277,16 +297,32 @@ internal static class Aws
             "aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_security_token",
             "aws_expiration", "aws_session_expiration", "expiration",
         };
+        var lines = File.ReadAllLines(path);
+
+        // Only temporary keys are removed: a section with a session token or an expiry. Long-term keys (an IAM user's
+        // access key, typed in by hand or by "aws configure") have neither, can't be got back, and are used by every
+        // other AWS tool on this PC, so they're never touched.
+        bool temporary = false, inSection = false;
+        foreach (var raw in lines)
+        {
+            string line = raw.Trim();
+            if (line.StartsWith('[') && line.EndsWith(']')) inSection = SameHeader(line[1..^1].Trim(), name);
+            else if (inSection && line.IndexOf('=') is > 0 and var eq &&
+                     TemporaryMarkers.Contains(line[..eq].Trim()) && line[(eq + 1)..].Trim().Length > 0)
+                temporary = true;
+        }
+        if (!temporary) return $"{name} has no temporary keys to remove (long-term keys, if any, are kept)";
+
         // Only the keys (and their expiry) are removed. The [profile] heading stays, so the profile is still
         // recognised and the next sign-in writes fresh keys into the same place.
         var kept = new List<string>();
-        bool inSection = false;
+        inSection = false;
         int removed = 0;
-        foreach (var raw in File.ReadAllLines(path))
+        foreach (var raw in lines)
         {
             string line = raw.Trim();
             if (line.StartsWith('[') && line.EndsWith(']'))
-                inSection = string.Equals(line[1..^1].Trim(), name, StringComparison.OrdinalIgnoreCase);
+                inSection = SameHeader(line[1..^1].Trim(), name);
             else if (inSection && line.IndexOf('=') is > 0 and var eq && keys.Contains(line[..eq].Trim()))
             {
                 removed++;
@@ -296,7 +332,7 @@ internal static class Aws
         }
 
         if (removed == 0) return $"{name} had no keys to remove";
-        File.WriteAllLines(path, kept);
+        WriteFileSafely(path, kept);
         return $"removed {name}'s AWS keys from {path}";
     }
 
@@ -324,7 +360,7 @@ internal static class Aws
             string line = raw.Trim();
             if (line.StartsWith('[') && line.EndsWith(']'))
             {
-                inSection = string.Equals(line[1..^1].Trim(), name, StringComparison.OrdinalIgnoreCase);
+                inSection = SameHeader(line[1..^1].Trim(), name);
                 output.Add(raw);
                 if (inSection && !written) { output.AddRange(fresh); written = true; }
                 continue;
@@ -339,10 +375,7 @@ internal static class Aws
             output.AddRange(fresh);
         }
 
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        string temp = path + ".switchboard-tmp";
-        File.WriteAllLines(temp, output);
-        File.Move(temp, path, overwrite: true);
+        WriteFileSafely(path, output);
     }
 
     /// <summary>
@@ -363,6 +396,12 @@ internal static class Aws
     public static void SetSectionValues(string header, IDictionary<string, string> values)
     {
         header = System.Text.RegularExpressions.Regex.Replace(header.Trim(), @"\s+", " ");
+        // A line break or bracket would add lines or whole sections of its own to the file
+        if (!IsSafeIniText(header) || header.Contains('[') || header.Contains(']'))
+            throw new ArgumentException("An AWS profile name can't contain line breaks or brackets.");
+        foreach (var kv in values)
+            if (!IsSafeIniText(kv.Key) || kv.Key.Contains('=') || kv.Key.Contains('[') || !IsSafeIniText(kv.Value ?? ""))
+                throw new ArgumentException($"The AWS setting \"{kv.Key}\" contains a line break or a character a setting can't have.");
         string path = ConfigPath;
         var lines = File.Exists(path) ? File.ReadAllLines(path).ToList() : new List<string>();
         var pending = new Dictionary<string, string>(values, StringComparer.OrdinalIgnoreCase);
@@ -384,8 +423,7 @@ internal static class Aws
             if (line.StartsWith('[') && line.EndsWith(']'))
             {
                 if (inSection) FlushPending();
-                inSection = System.Text.RegularExpressions.Regex.Replace(line[1..^1].Trim(), @"\s+", " ")
-                    .Equals(header, StringComparison.OrdinalIgnoreCase);
+                inSection = SameHeader(System.Text.RegularExpressions.Regex.Replace(line[1..^1].Trim(), @"\s+", " "), header);
                 found |= inSection;
                 output.Add(raw);
                 continue;
@@ -406,10 +444,66 @@ internal static class Aws
             output.AddRange(pending.Where(kv => !string.IsNullOrEmpty(kv.Value)).Select(kv => $"{kv.Key} = {kv.Value}"));
         }
 
+        WriteFileSafely(path, output);
+    }
+
+    /// <summary>Keys that only temporary (session) keys have: their presence is what makes keys safe to remove.</summary>
+    private static readonly HashSet<string> TemporaryMarkers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "aws_session_token", "aws_security_token", "aws_expiration", "aws_session_expiration", "expiration",
+    };
+
+    /// <summary>
+    /// Whether two section names are the same profile. The AWS CLI and SDKs treat profile names as case-sensitive
+    /// ([Dev] and [dev] are two profiles), so only the "profile" / "sso-session" keyword ignores case.
+    /// </summary>
+    private static bool SameHeader(string a, string b)
+    {
+        static string Normal(string h)
+        {
+            foreach (var word in new[] { "profile ", "sso-session " })
+                if (h.StartsWith(word, StringComparison.OrdinalIgnoreCase)) return word + h[word.Length..].TrimStart();
+            return h.Equals("default", StringComparison.OrdinalIgnoreCase) ? "default" : h;
+        }
+        return string.Equals(Normal(a), Normal(b), StringComparison.Ordinal);
+    }
+
+    private static bool IsSafeIniText(string text) => text.IndexOfAny(new[] { '\r', '\n', '\0' }) < 0;
+
+    /// <summary>Thrown when an AWS file couldn't be written (in use, no permission ...), so callers can say so.</summary>
+    public sealed class FileWriteException(string message, Exception inner) : IOException(message, inner);
+
+    /// <summary>
+    /// Write an AWS file via a temporary file + move, so a failure can't leave it half-written (lesson 18). Another
+    /// program (the AWS CLI, an SDK) may have the file open for a moment, so the move is retried briefly. The
+    /// temporary file is always deleted: it may hold live keys.
+    /// </summary>
+    internal static void WriteFileSafely(string path, IEnumerable<string> lines)
+    {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string temp = path + ".switchboard-tmp";
-        File.WriteAllLines(temp, output);
-        File.Move(temp, path, overwrite: true);
+        try
+        {
+            File.WriteAllLines(temp, lines);
+            for (int attempt = 1; ; attempt++)
+            {
+                try { File.Move(temp, path, overwrite: true); return; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 10)
+                {
+                    Thread.Sleep(200);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Write($"Couldn't write {path}: {ex.Message}");
+            throw new FileWriteException($"Couldn't save {Path.GetFileName(path)} ({path}): {ex.Message} " +
+                "Another program may have it open; try again in a moment.", ex);
+        }
+        finally
+        {
+            try { if (File.Exists(temp)) File.Delete(temp); } catch { /* best effort */ }
+        }
     }
 
     public static RegionEndpoint Region(string region) => RegionEndpoint.GetBySystemName(region);
@@ -807,7 +901,10 @@ internal sealed class Tunnel : IDisposable
         while (sw.Elapsed < TimeSpan.FromSeconds(30))
         {
             if (p.HasExited) break;
-            if (IsListening(t.Port)) return t;
+            // Ready only once the plugin says it opened *this* port ("Port 51234 opened for sessionId ..."). Something
+            // merely listening there isn't enough: the port is released before the plugin starts, so another program
+            // could take it in between, and Remote Desktop would then send the sign-in to that program.
+            if (t.ReportedOpen() && IsListening(t.Port)) return t;
             await Task.Delay(250);
         }
 
@@ -842,6 +939,13 @@ internal sealed class Tunnel : IDisposable
             _output.AppendLine(line);
             try { _log?.WriteLine(line); } catch { }
         }
+    }
+
+    /// <summary>Whether the plugin has reported opening the tunnel's local port.</summary>
+    private bool ReportedOpen()
+    {
+        lock (_gate)
+            return _output.ToString().Contains($"Port {Port} opened", StringComparison.OrdinalIgnoreCase);
     }
 
     private string Captured()
