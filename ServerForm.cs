@@ -4,6 +4,14 @@ using System.Windows.Forms;
 
 namespace SwitchboardRM;
 
+/// <summary>The Server window's pages, in the order they're listed (opened straight at one from the toolbar, the server
+/// list's menu and its details panel).</summary>
+internal enum ServerPage
+{
+    Overview = 0, Screen = 1, Tags = 2, Protection = 3, InstanceType = 4, Disks = 5, Network = 6, Images = 7,
+    RunCommand = 8, Patches = 9, Inside = 10, Graphs = 11,
+}
+
 /// <summary>
 /// The Server window (AWS server > Manage server): pages on the left, the chosen page on the right.
 ///   Overview: details, disks, status checks, scheduled events
@@ -107,6 +115,25 @@ internal sealed partial class ServerForm : Form
     public bool Changed { get; private set; }
     /// <summary>The server was terminated from this window (Protection page).</summary>
     public bool Terminated { get; private set; }
+    /// <summary>The server this window manages (one window per server: opening it again brings this one forward).</summary>
+    public string InstanceId => _instanceId;
+    /// <summary>The page shown when the window opens.</summary>
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public ServerPage StartPage { get; set; } = ServerPage.Overview;
+
+    /// <summary>Closes without asking about unsaved changes (Switchboard is exiting or Windows is shutting down).</summary>
+    public void CloseQuietly()
+    {
+        _guard.Enabled = false;
+        Close();
+    }
+
+    /// <summary>Shows a page of a window that's already open.</summary>
+    public void OpenPage(ServerPage page)
+    {
+        if (IsDisposed) return;
+        if ((int)page != _current) ShowPage((int)page);
+    }
 
     /// <param name="peers">Other online servers in the same region (Run command's "Also run on").</param>
     public ServerForm(string profile, string region, string instanceId, string name, AppSettings settings, IEnumerable<CommandTarget> peers)
@@ -119,9 +146,10 @@ internal sealed partial class ServerForm : Form
         Text = $"Server: {name} ({instanceId})";
         if (AppIcon.Icon != null) Icon = AppIcon.Icon;
         Font = new Font("Segoe UI", 9.5F);
-        StartPosition = FormStartPosition.CenterParent;
-        ShowInTaskbar = false;
-        MinimizeBox = false;
+        // a window of its own (3.32.0), not a dialog: it stays open beside the tabs, one per server, with a taskbar button
+        StartPosition = FormStartPosition.Manual;
+        ShowInTaskbar = true;
+        MinimizeBox = true;
         // Tall enough for the list pages without scrolling, but never taller than the screen it opens on.
         int room = Screen.FromPoint(Cursor.Position).WorkingArea.Height - LogicalToDeviceUnits(60);
         ClientSize = new Size(LogicalToDeviceUnits(880), Math.Min(LogicalToDeviceUnits(820), Math.Max(LogicalToDeviceUnits(480), room)));
@@ -175,7 +203,8 @@ internal sealed partial class ServerForm : Form
         guard.KeepEditing = () => { var first = UnsavedPages().FirstOrDefault(); if (first.What != null) ShowPage(first.Page); };
         _guard = guard;
 
-        var close = new Button { Text = "Close", AutoSize = true, MinimumSize = new Size(96, 32), DialogResult = DialogResult.Cancel };
+        var close = new Button { Text = "Close", AutoSize = true, MinimumSize = new Size(96, 32) };
+        close.Click += (_, _) => Close();   // a DialogResult closes only a dialog, and this window isn't one
         CancelButton = close;
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 52, Padding = new Padding(16, 8, 16, 8) };
         buttons.Controls.Add(close);
@@ -195,7 +224,7 @@ internal sealed partial class ServerForm : Form
     protected override async void OnShown(EventArgs e)
     {
         base.OnShown(e);
-        ShowPage(0);
+        ShowPage((int)StartPage);
         await LoadDetailsAsync();
     }
 

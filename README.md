@@ -58,7 +58,12 @@ can reach it, without opening the AWS console.
 - **Your tabs and layout come back** next time: tabs reopen and reconnect, and the window, columns and panels are as
   you left them. Optionally, terminals show their previous output too.
 
-**Managing AWS servers** (right-click a server > Manage server)
+**At a glance:** the details panel under the server list shows the selected server's screen (a small console
+screenshot), how long it has been running, its addresses, CPU for the last hour and its alarms, with links to the
+Server window's pages.
+
+**Managing AWS servers** (the toolbar's Server button, or right-click a server > Manage server): a window of its own
+per server, which can stay open beside your tabs
 - Overview: details, disks, AWS status checks and scheduled events (maintenance, retirement).
 - Screen and log: a live console screenshot and the system log, even when the server can't be reached.
 - Name and tags; termination and stop protection; instance type (with prices); disks (grow, with the partition
@@ -113,9 +118,9 @@ can reach it, without opening the AWS console.
 | Connecting, port forwarding | `ssm:StartSession` (instances and the `AWS-StartPortForwardingSession` / `AWS-StartPortForwardingSessionToRemoteHost` documents), `ssm:TerminateSession` |
 | Serial console | `ec2-instance-connect:SendSerialConsoleSSHPublicKey`; to turn access on for the account, `ec2:EnableSerialConsoleAccess` |
 | Start, stop, reboot, terminate | `ec2:StartInstances`, `ec2:StopInstances`, `ec2:RebootInstances`, `ec2:TerminateInstances` |
-| Server window | `ec2:Describe*`, `ec2:GetConsoleScreenshot`, `ec2:GetConsoleOutput`, `ec2:CreateTags`, `ec2:DeleteTags`, `ec2:ModifyInstanceAttribute`, `ec2:Monitor/UnmonitorInstances`, `ec2:ModifyVolume`, `ec2:CreateVolume`, `ec2:AttachVolume`, `ec2:DetachVolume`, `ec2:ModifyNetworkInterfaceAttribute`, `ec2:Assign/UnassignPrivateIpAddresses`, `ec2:Associate/Replace/DisassociateIamInstanceProfile`, `ec2:CreateImage`, `ec2:CreateSnapshots`, `iam:PassRole` |
+| Server window (and the details panel's screen picture: `ec2:GetConsoleScreenshot`) | `ec2:Describe*`, `ec2:GetConsoleScreenshot`, `ec2:GetConsoleOutput`, `ec2:CreateTags`, `ec2:DeleteTags`, `ec2:ModifyInstanceAttribute`, `ec2:Monitor/UnmonitorInstances`, `ec2:ModifyVolume`, `ec2:CreateVolume`, `ec2:AttachVolume`, `ec2:DetachVolume`, `ec2:ModifyNetworkInterfaceAttribute`, `ec2:Assign/UnassignPrivateIpAddresses`, `ec2:Associate/Replace/DisassociateIamInstanceProfile`, `ec2:CreateImage`, `ec2:CreateSnapshots`, `iam:PassRole` |
 | Run command, patches, inventory, Inside the server | `ssm:SendCommand` (also the `AWS-UpdateSSMAgent` document), `ssm:GetCommandInvocation`, `ec2:DescribeSecurityGroups` and `ec2:DescribeManagedPrefixLists` (security group rules), `ssm:DescribeInstancePatchStates`, `ssm:DescribeInstancePatches`, `ssm:ListInventoryEntries` |
-| Graphs and alarms | `cloudwatch:GetMetricData`, `cloudwatch:ListMetrics`, `cloudwatch:DescribeAlarms`; to turn alarm actions off/on, `cloudwatch:DisableAlarmActions` and `cloudwatch:EnableAlarmActions` |
+| Graphs and alarms, the details panel's CPU and alarms | `cloudwatch:GetMetricData`, `cloudwatch:ListMetrics`, `cloudwatch:DescribeAlarms`; to turn alarm actions off/on, `cloudwatch:DisableAlarmActions` and `cloudwatch:EnableAlarmActions` |
 | Volumes and snapshots | `ec2:DescribeVolumes`, `ec2:DescribeSnapshots`, `ec2:DescribeImages`, `ec2:CreateVolume`, `ec2:AttachVolume`, `ec2:DetachVolume`, `ec2:ModifyVolume`, `ec2:CreateSnapshot`, `ec2:CopySnapshot`, `ec2:DeleteVolume`, `ec2:DeleteSnapshot`, `ec2:CreateTags`, `ec2:DeleteTags`, `ec2:GetEbsDefaultKmsKeyId`, `kms:ListAliases` and `kms:DescribeKey` (to list keys), and use of the key for EBS (`kms:CreateGrant`, `kms:GenerateDataKeyWithoutPlaintext`, `kms:Decrypt`) |
 | New server | `ec2:RunInstances`, `ec2:Describe*`, `ssm:GetParameters*` (AWS's public image list), `iam:ListInstanceProfiles`, `iam:ListAttachedRolePolicies`, `iam:PassRole`, `pricing:GetProducts` (prices; optional) |
 
@@ -182,7 +187,7 @@ Then click **Sign in**.
 | Ctrl+, | Settings |
 | Ctrl+Alt+End | Ctrl+Alt+Del inside a Remote Desktop session |
 
-- **Right-click a server** for Connect (and Connect with SSH / Remote Desktop / VNC), Connect as, Serial console, Sign-in for this server, Get Windows password, Manage server, Port forwarding, New server like this one,
+- **Right-click a server** for Connect (and Connect with SSH / Remote Desktop / VNC), Connect as, Serial console, Sign-in for this server, Get Windows password, Manage server, Inside the server, Graphs and alarms, Port forwarding, New server like this one,
   Start / Stop / Reboot (on every selected server) and Terminate.
 - **Right-click a tab** for Reconnect, Send Ctrl+Alt+Del, Move left / right, Pop out to own window, Dock to bottom
   and Close. A popped-out window's bar has Return to main window, Full screen, Keep on top, Ctrl+Alt+Del and

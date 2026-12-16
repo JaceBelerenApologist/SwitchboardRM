@@ -3,6 +3,29 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.32.0 (2026-12-16)
+
+- New **details panel under the server list**: the selected server's details at a glance, without opening anything.
+  For AWS (EC2) servers it shows a small picture of the server's screen (click it for full size; the corner button
+  takes a new one), how long it has been running, its type and addresses, CPU for the last hour, how many of its
+  CloudWatch alarms are in alarm, and links straight to the Server window's pages (Overview, Screen and log, Inside
+  the server, Graphs and alarms, Run command). Saved connections show their address, user and description. Drag the
+  bar above the panel to resize it, or click its header to fold it down to one line; both are remembered.
+  AWS is read only for the server you select, once you stop moving through the list, and kept for a while (the
+  picture for a minute, CPU and alarms for five) so going back and forth doesn't read it again. The picture is taken
+  the same way as on the Screen and log page, which wakes the server's display so it isn't black.
+- New **Server** button on the toolbar: opens the selected server's window straight at a page (Overview, Screen and
+  log, Inside the server, Graphs and alarms, Run command, Patches and agent). The server list's right-click menu also
+  has Inside the server and Graphs and alarms.
+- The **Server window is now a window of its own** instead of a dialog: the main window stays usable while it's open,
+  so you can keep graphs or Inside the server next to a Remote Desktop tab, and open several servers at once (one
+  window per server; opening a server again brings its window forward at the page you chose). Each has a taskbar
+  button. Closing Switchboard closes them, asking first if one has unsaved changes.
+- In the details panel, a line too long to fit ends in "..."; pointing at it shows the whole line.
+- Security: the CBOR library the AWS SDK uses to read CloudWatch's answers (System.Formats.Cbor) is now 11.0.1. The
+  11.0.0 it came with can be made to use a lot of CPU by specially crafted data (CVE-2026-128145). The only data it
+  reads comes from AWS, so the risk was low.
+
 ## 3.31.0 (2026-12-10)
 
 - Server tooltips (the server list, and AWS tabs) show how long a server has been running and when it was started,

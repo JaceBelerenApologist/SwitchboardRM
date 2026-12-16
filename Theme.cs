@@ -676,6 +676,7 @@ internal static class Icons
     public const string Pin = "\uE718";      // pushpin (keep on top)
     public const string Unpin = "\uE77A";    // crossed pushpin
     public const string Keyboard = "\uE765"; // keyboard (Ctrl+Alt+Del)
+    public const string Manage = "\uE9D9";   // diagnostic pulse (the Server window's pages)
 
     /// <summary>A glyph drawn into a transparent square bitmap, for ToolStrip items that show an icon and text.</summary>
     public static Bitmap Render(string glyph, Color color, int px)

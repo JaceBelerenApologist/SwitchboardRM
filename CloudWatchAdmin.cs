@@ -223,37 +223,68 @@ internal static class CloudWatchAdmin
     }
 
     /// <summary>The metric alarms watching this server (directly, or through a metric in a metric-math alarm).</summary>
-    public static async Task<List<AlarmInfo>> AlarmsAsync(string profile, string region, string instanceId, CancellationToken ct)
+    /// <param name="maxAge">Reuse the region's alarms read within this time (the server list's details panel reads them
+    /// for every server clicked); null reads them now.</param>
+    public static async Task<List<AlarmInfo>> AlarmsAsync(string profile, string region, string instanceId, CancellationToken ct, TimeSpan? maxAge = null)
     {
-        using var cw = Client(profile, region);
         var list = new List<AlarmInfo>();
         bool Mine(List<Dimension> dims) => (dims ?? new()).Any(d => d.Name == "InstanceId" && d.Value == instanceId);
+        foreach (var a in await RegionAlarmsAsync(profile, region, ct, maxAge))
+        {
+            bool direct = Mine(a.Dimensions);
+            if (!direct && !(a.Metrics ?? new()).Any(m => Mine(m.MetricStat?.Metric?.Dimensions))) continue;
+            list.Add(new AlarmInfo
+            {
+                Name = a.AlarmName,
+                State = a.StateValue?.Value ?? "",
+                Condition = Condition(a),
+                Reason = a.StateReason ?? "",
+                Description = a.AlarmDescription ?? "",
+                Changed = a.StateUpdatedTimestamp,
+                ActionsEnabled = a.ActionsEnabled ?? false,
+                HasActions = (a.AlarmActions?.Count ?? 0) + (a.OKActions?.Count ?? 0) + (a.InsufficientDataActions?.Count ?? 0) > 0,
+                MetricName = direct ? a.MetricName : null,
+                Namespace = direct ? a.Namespace : null,
+                Threshold = a.Threshold,
+            });
+        }
+        return list.OrderBy(a => a.State == "ALARM" ? 0 : a.State == "OK" ? 2 : 1).ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    // every metric alarm in a region, by profile and region, with when it was read
+    private static readonly Dictionary<(string, string), (DateTime Read, List<MetricAlarm> Alarms)> _regionAlarms = new();
+    private static readonly object _alarmLock = new();
+
+    private static async Task<List<MetricAlarm>> RegionAlarmsAsync(string profile, string region, CancellationToken ct, TimeSpan? maxAge)
+    {
+        var key = (profile ?? "", region ?? "");
+        lock (_alarmLock)
+            if (maxAge is TimeSpan age && _regionAlarms.TryGetValue(key, out var c) && DateTime.UtcNow - c.Read < age) return c.Alarms;
+        using var cw = Client(profile, region);
+        var all = new List<MetricAlarm>();
         string token = null;
         do
         {
             var page = await cw.DescribeAlarmsAsync(new DescribeAlarmsRequest { AlarmTypes = new List<string> { "MetricAlarm" }, NextToken = token }, ct);
-            foreach (var a in page.MetricAlarms ?? new())
-            {
-                bool direct = Mine(a.Dimensions);
-                if (!direct && !(a.Metrics ?? new()).Any(m => Mine(m.MetricStat?.Metric?.Dimensions))) continue;
-                list.Add(new AlarmInfo
-                {
-                    Name = a.AlarmName,
-                    State = a.StateValue?.Value ?? "",
-                    Condition = Condition(a),
-                    Reason = a.StateReason ?? "",
-                    Description = a.AlarmDescription ?? "",
-                    Changed = a.StateUpdatedTimestamp,
-                    ActionsEnabled = a.ActionsEnabled ?? false,
-                    HasActions = (a.AlarmActions?.Count ?? 0) + (a.OKActions?.Count ?? 0) + (a.InsufficientDataActions?.Count ?? 0) > 0,
-                    MetricName = direct ? a.MetricName : null,
-                    Namespace = direct ? a.Namespace : null,
-                    Threshold = a.Threshold,
-                });
-            }
+            all.AddRange(page.MetricAlarms ?? new());
             token = page.NextToken;
         } while (!string.IsNullOrEmpty(token));
-        return list.OrderBy(a => a.State == "ALARM" ? 0 : a.State == "OK" ? 2 : 1).ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        lock (_alarmLock) _regionAlarms[key] = (DateTime.UtcNow, all);
+        return all;
+    }
+
+    /// <summary>Average CPU over the last hour, 5-minute points (what every server has, detailed monitoring or not).</summary>
+    public static async Task<List<(DateTime Time, double Value)>> CpuLastHourAsync(string profile, string region, string instanceId, CancellationToken ct)
+    {
+        using var cw = Client(profile, region);
+        var q = new Query
+        {
+            Id = "cpu", Namespace = "AWS/EC2", Metric = "CPUUtilization", Stat = "Average",
+            Dimensions = new List<Dimension> { new() { Name = "InstanceId", Value = instanceId } },
+        };
+        var end = DateTime.UtcNow;
+        var data = await GetDataAsync(cw, new List<Query> { q }, end.AddHours(-1), end, 300, ct);
+        return data["cpu"];
     }
 
     /// <summary>"CPUUtilization Average > 80 for 3 of 3 periods of 5 min".</summary>

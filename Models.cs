@@ -148,6 +148,10 @@ internal sealed class AppSettings
         _ => DarkMode,
     };
     public int ListWidth { get; set; } = 760;
+    /// <summary>Height of the details panel under the server list, in pixels (0 = a default for the screen).</summary>
+    public int DetailsHeight { get; set; }
+    /// <summary>The details panel shows only its header line.</summary>
+    public bool DetailsCollapsed { get; set; }
     /// <summary>The main window's normal (not maximized) position and size: left, top, width, height. Empty = default.</summary>
     public int[] WindowBounds { get; set; } = Array.Empty<int>();
     public bool WindowMaximized { get; set; }

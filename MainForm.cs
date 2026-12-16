@@ -216,6 +216,16 @@ internal sealed class MainForm : Form
     private FormWindowState _restoreState = FormWindowState.Normal;
     private readonly ToolStripMenuItem _miClone = new("New server &like this one ...");
     private readonly ToolStripMenuItem _miManage = new("&Manage server ...");
+    private readonly ToolStripMenuItem _miInside = new("&Inside the server ...");
+    private readonly ToolStripMenuItem _miGraphs = new("&Graphs and alarms ...");
+    // the selected server's Server window pages, straight from the toolbar (3.32.0)
+    private readonly ToolStripDropDownButton _btnServer = new("Server")
+    { ToolTipText = "Open the selected server's window at a page: details, screen, what's inside it, graphs and alarms ..." };
+    // the details panel under the server list, and the bar that resizes it
+    private readonly ServerPanel _details = new() { Dock = DockStyle.Bottom };
+    private readonly Splitter _detailsSplitter = new() { Dock = DockStyle.Bottom, MinSize = 120, MinExtra = 120 };
+    // open Server windows (one per server, not dialogs since 3.32.0)
+    private readonly List<ServerForm> _serverWindows = new();
     private readonly ToolStripMenuItem _miForward = new("Port &forwarding ...");
     private readonly ToolStripMenuItem _miTerminate = new("&Terminate ...");
     private readonly List<PortForward> _forwards = new();
@@ -365,6 +375,17 @@ internal sealed class MainForm : Form
         _btnList.Margin = new Padding(4, 1, 0, 2);
         _btnSettings.Margin = new Padding(0, 1, 6, 2); // a little breathing room from the window edge
         _btnShell.DisplayStyle = ToolStripItemDisplayStyle.Text;
+        _btnServer.DisplayStyle = ToolStripItemDisplayStyle.ImageAndText;
+        _btnServer.ImageScaling = ToolStripItemImageScaling.None;
+        _btnServer.Padding = new Padding(3, 1, 4, 1);
+        _btnServer.Enabled = false;   // until an AWS (EC2) server is selected
+        foreach (var (title, page) in new[]
+                 {
+                     ("Overview", ServerPage.Overview), ("Screen and log", ServerPage.Screen), ("Inside the server", ServerPage.Inside),
+                     ("Graphs and alarms", ServerPage.Graphs), ("Run command", ServerPage.RunCommand), ("Patches and agent", ServerPage.Patches),
+                 })
+            _btnServer.DropDownItems.Add(new ToolStripMenuItem(title, null,
+                async (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) await ManageServerAsync(target, page); }));
         foreach (var b in new[] { _btnConnect, _btnStart, _btnStop, _btnReboot })
         {
             b.DisplayStyle = ToolStripItemDisplayStyle.ImageAndText;
@@ -383,7 +404,7 @@ internal sealed class MainForm : Form
         {
             _btnList, _btnRefresh, _btnAdd, _btnShell,
             new ToolStripSeparator { Margin = new Padding(6, 0, 6, 0) },
-            _btnConnect, _btnStart, _btnStop, _btnReboot,
+            _btnConnect, _btnStart, _btnStop, _btnReboot, _btnServer,
             new ToolStripSeparator { Margin = new Padding(14, 0, 14, 0) },  // clear gap between server controls and the profile
             new ToolStripLabel("AWS profile"), _cboProfile,
             _btnSignIn, _btnSignOut, _btnAuth, KeepHost(), _btnCancel,
@@ -576,7 +597,7 @@ internal sealed class MainForm : Form
             new ToolStripMenuItem("Copy instance ID", null, (_, _) => CopyToClipboard(Selected()?.Id)),
             new ToolStripMenuItem("Copy IP address", null, (_, _) => CopyToClipboard(Selected()?.Ip)),
             new ToolStripSeparator(),
-            _miManage, _miForward, _miClone,
+            _miManage, _miInside, _miGraphs, _miForward, _miClone,
             new ToolStripSeparator(),
             _miAdd, _miEdit, _miRemove,
             new ToolStripSeparator(),
@@ -587,6 +608,8 @@ internal sealed class MainForm : Form
         _miSignIn.Click += (_, _) => { if (Selected() is { IsSaved: false } target) EditServerSignIn(target); };
         _miWinPassword.Click += (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) GetWindowsPassword(target); };
         _miManage.Click += async (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) await ManageServerAsync(target); };
+        _miInside.Click += async (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) await ManageServerAsync(target, ServerPage.Inside); };
+        _miGraphs.Click += async (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) await ManageServerAsync(target, ServerPage.Graphs); };
         _miForward.Click += async (_, _) => { if (Selected() is { IsSaved: false } target) await StartPortForwardAsync(target); };
         _miTerminate.Click += async (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) await TerminateServerAsync(target); };
         _listMenu.Opening += (_, e) =>
@@ -605,7 +628,7 @@ internal sealed class MainForm : Form
                 return;
             }
             foreach (ToolStripItem item in _listMenu.Items) item.Visible = true;
-            _miClone.Visible = _miManage.Visible = _miTerminate.Visible = _miSerial.Visible =
+            _miClone.Visible = _miManage.Visible = _miInside.Visible = _miGraphs.Visible = _miTerminate.Visible = _miSerial.Visible =
                 Selected() is { IsEc2: true, IsSaved: false };   // EC2 servers only
             _miForward.Visible = Selected() is { IsSaved: false, Managed: true };   // through Session Manager
             _miSignIn.Visible = Selected() is { IsSaved: false };   // saved connections have their own user (Edit)
@@ -618,6 +641,19 @@ internal sealed class MainForm : Form
         _split.Panel1.Controls.Add(searchPanel);
         _split.Panel1.Controls.Add(_viewBar);   // added after the search row, so it docks above it
         _split.Panel1.Controls.Add(_list);
+        // the details panel docks first (at the bottom), its splitter just above it, the list fills the rest
+        _split.Panel1.Controls.Add(_detailsSplitter);
+        _split.Panel1.Controls.Add(_details);
+        _details.Content = TipFor;
+        _details.OpenPage = async (inst, page) => await ManageServerAsync(inst, page);
+        _details.Collapsed = _settings.DetailsCollapsed;
+        _details.CollapsedChanged += (_, _) => { _settings.DetailsCollapsed = _details.Collapsed; SizeDetails(); LayoutChanged(); };
+        _detailsSplitter.SplitterMoved += (_, _) =>
+        {
+            if (!_details.Collapsed) _settings.DetailsHeight = _details.Height;
+            LayoutChanged();
+        };
+        _split.Panel1.Resize += (_, _) => SizeDetails();
         _list.BringToFront();
 
         // right: tabs + hint
@@ -903,6 +939,7 @@ internal sealed class MainForm : Form
             _split.SplitterDistance = Math.Clamp(_settings.ListWidth, 150, Math.Max(150, _split.Width - 200));
         }
         catch { /* window too small, keep defaults */ }
+        SizeDetails();
     }
 
     /// <summary>
@@ -962,6 +999,13 @@ internal sealed class MainForm : Form
                 HideToTray(closing: true);
                 return;
             }
+        }
+        // open Server windows close first, each asking about its own unsaved changes; one kept open stops the exit
+        if (!shuttingDown && !_updating && _serverWindows.Count > 0 && !CloseServerWindows())
+        {
+            e.Cancel = true;
+            _exitRequested = false;
+            return;
         }
         if (!_closeConfirmed)
         {
@@ -2287,16 +2331,63 @@ internal sealed class MainForm : Form
         f.ShowDialog(this);
     }
 
-    private async Task ManageServerAsync(Instance inst)
+    /// <summary>The Server window for a server, at a page. A window of its own (3.32.0), one per server: if that server's
+    /// window is already open, it comes forward at the page instead.</summary>
+    private async Task ManageServerAsync(Instance inst, ServerPage page = ServerPage.Overview)
     {
+        if (_serverWindows.FirstOrDefault(w => w.InstanceId == inst.Id && !w.IsDisposed) is { } open)
+        {
+            open.OpenPage(page);
+            if (open.WindowState == FormWindowState.Minimized) open.WindowState = FormWindowState.Normal;
+            open.Activate();
+            return;
+        }
         if (string.IsNullOrEmpty(Profile)) { SetStatus("Choose an AWS profile and sign in first."); return; }
         if (!await EnsureSignedInAsync($"managing {inst.Name}")) { SetStatus("Not signed in to AWS."); return; }
+        // the sign-in may have taken a while: another click could have opened it meanwhile
+        if (_serverWindows.Any(w => w.InstanceId == inst.Id && !w.IsDisposed)) { await ManageServerAsync(inst, page); return; }
         var peers = _aws.Where(x => x.Region == inst.Region && x.Online && x.Id != inst.Id)
             .Select(x => new CommandTarget(x.Id, x.Name, x.Platform.Contains("Windows", StringComparison.OrdinalIgnoreCase)));
-        using var f = new ServerForm(Profile, inst.Region, inst.Id, inst.Name, _settings, peers);
-        f.ShowDialog(this);
-        if (f.Terminated) AfterTermination(inst);
-        if (f.Changed || f.Terminated) await RefreshAsync();
+        var f = new ServerForm(Profile, inst.Region, inst.Id, inst.Name, _settings, peers) { StartPage = page };
+        // over the main window (centred), a little further down and right for each one already open
+        var screen = Screen.FromControl(this).WorkingArea;
+        int step = LogicalToDeviceUnits(28) * _serverWindows.Count;
+        var at = new Point(Left + (Width - f.Width) / 2 + step, Top + (Height - f.Height) / 2 + step);
+        f.Location = new Point(Math.Clamp(at.X, screen.Left, Math.Max(screen.Left, screen.Right - f.Width)),
+                               Math.Clamp(at.Y, screen.Top, Math.Max(screen.Top, screen.Bottom - f.Height)));
+        _serverWindows.Add(f);
+        f.FormClosed += async (_, _) =>
+        {
+            _serverWindows.Remove(f);
+            if (_closeReady || IsDisposed) return;
+            if (f.Terminated) AfterTermination(inst);
+            if (f.Changed || f.Terminated) await RefreshAsync();
+        };
+        f.Show();
+    }
+
+    /// <summary>Closes the Server windows as the user would (each asks about unsaved changes). False if one stayed open.</summary>
+    private bool CloseServerWindows()
+    {
+        foreach (var w in _serverWindows.ToList()) { try { w.Close(); } catch { } }
+        return _serverWindows.All(w => w.IsDisposed);
+    }
+
+    /// <summary>The details panel's height: the saved one (or a default), leaving the list some room; just its header when collapsed.</summary>
+    private void SizeDetails()
+    {
+        int room = _split.Panel1.Height - _detailsSplitter.Height;
+        if (room <= 0) return;
+        if (_details.Collapsed)
+        {
+            _detailsSplitter.Enabled = false;
+            _details.Height = _details.HeaderHeight;
+            return;
+        }
+        _detailsSplitter.Enabled = true;
+        int want = _settings.DetailsHeight > 0 ? _settings.DetailsHeight : LogicalToDeviceUnits(430);
+        int max = Math.Max(_details.HeaderHeight, room - LogicalToDeviceUnits(150));   // the list keeps a few rows
+        _details.Height = Math.Clamp(want, Math.Min(LogicalToDeviceUnits(120), max), max);
     }
 
     // ---------------------------------------------------------------- remembering the layout
@@ -4025,6 +4116,7 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        foreach (var w in _serverWindows.ToList()) { try { w.CloseQuietly(); } catch { } }
         foreach (var s in _sessions.Where(x => x.Popout != null).ToList())
         {
             s.Popout.ClosingQuietly = true;
@@ -4368,6 +4460,8 @@ internal sealed class MainForm : Form
     private void UpdateActionStates()
     {
         var i = Selected();
+        _details.ShowServer(i, Profile);
+        _btnServer.Enabled = i is { IsEc2: true, IsSaved: false };
         bool busy = i != null && _actions.ContainsKey(i.Id);
         bool canConnect = i != null && (i.IsSaved || i.Online || (i.IsEc2 && !busy && i.State == "stopped"));
         bool canStart = i != null && i.IsEc2 && !busy && i.State == "stopped";
@@ -4405,6 +4499,7 @@ internal sealed class MainForm : Form
                      (new ToolStripItem[] { _btnStart, _smStart, _miStart }, Icons.Start, p.Good),
                      (new ToolStripItem[] { _btnStop, _smStop, _miStop }, Icons.Stop, p.Bad),
                      (new ToolStripItem[] { _btnReboot, _smReboot, _miReboot }, Icons.Reboot, p.Warn),
+                     (new ToolStripItem[] { _btnServer }, Icons.Manage, p.AccentFore),
                      (new ToolStripItem[] { _btnSignIn }, Icons.SignIn, p.AccentFore),
                      (new ToolStripItem[] { _btnSignOut }, Icons.SignOut, p.Muted),
                  })
