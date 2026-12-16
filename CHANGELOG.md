@@ -3,6 +3,16 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.32.1 (2026-12-16)
+
+- The details panel under the server list no longer repeats the server's Name tag at the bottom: the name is already
+  its heading. Other tags are still listed.
+- The details panel scrolls when there's more than fits: with the mouse wheel, or by dragging the thin bar on its
+  right (click above or below the bar for a page). The name and state stay at the top, and choosing another server
+  starts from the top again. No more resizing the panel to see the tags or links.
+- The app folder no longer contains two .xml files (WebView2's programmer documentation, copied in by the build and
+  never used by the app).
+
 ## 3.32.0 (2026-12-16)
 
 - New **details panel under the server list**: the selected server's details at a glance, without opening anything.

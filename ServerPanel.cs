@@ -38,6 +38,11 @@ internal sealed class ServerPanel : Control
     private readonly System.Windows.Forms.Timer _tick = new() { Interval = 10000 };   // stale pictures/figures, "20 s ago"
     private readonly ToolTip _tip = new();
     private readonly List<(Rectangle Rect, Hit Hit, ServerPage Page)> _hits = new();
+    // the body scrolls under the header when it's taller than the panel (3.32.1)
+    private int _scroll, _contentHeight;
+    private Rectangle _bar, _thumb;          // the scroll bar's track and thumb (empty when it all fits)
+    private bool _dragging, _barHover;
+    private int _dragFromY, _dragFromScroll;
     // lines cut short with "...": hovering one shows it in full
     private readonly List<(Rectangle Rect, string Text)> _clipped = new();
     private CancellationTokenSource _cts = new();
@@ -105,6 +110,7 @@ internal sealed class ServerPanel : Control
         _cts.Dispose();
         _cts = new CancellationTokenSource();
         _settle.Stop();
+        _scroll = 0;   // another server: from the top
         if (inst != null) _settle.Start();
     }
 
@@ -264,48 +270,59 @@ internal sealed class ServerPanel : Control
         int pad = Px(10), hh = HeaderHeight;
         using var border = new Pen(p.Border);
 
-        // ---- header: name, state, open, collapse
-        using (var raised = new SolidBrush(p.Raised)) g.FillRectangle(raised, 0, 0, Width, hh);
-        g.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
-        if (!_collapsed) g.DrawLine(border, 0, hh - 1, Width, hh - 1);
-        _hits.Add((new Rectangle(0, 0, Width, hh), Hit.Header, default));
-        int btn = hh - Px(8);
-        var collapse = new Rectangle(Width - pad - btn, (hh - btn) / 2, btn, btn);
-        DrawButton(g, collapse, _collapsed ? Icons.ShowUp : Icons.HideDown, Hit.Collapse, p.Muted);
-        int right = collapse.Left - Px(4);
-        if (_inst is { IsEc2: true, IsSaved: false })
+        // ---- header: name, state, open, collapse. A local function: drawn again after the body, because TextRenderer
+        // doesn't honour the clip, so scrolled-up body text would otherwise show over it.
+        TipContent tip = _inst == null ? null : Content?.Invoke(_inst) ?? new TipContent { Title = _inst.Name };
+        void Header()
         {
-            var open = new Rectangle(right - btn, collapse.Top, btn, btn);
-            DrawButton(g, open, Icons.Undock, Hit.Open, p.Muted);
-            right = open.Left - Px(4);
-        }
-        int ty = (hh - Font.Height) / 2;
-        if (_inst == null)
-        {
-            Draw(g, "Select a server to see its details here", Font, p.Muted, pad, ty, right - pad);
-            return;
-        }
-        var tip = Content?.Invoke(_inst) ?? new TipContent { Title = _inst.Name };
-        var status = tip.Rows.FirstOrDefault(r => r.Label == "Status");
-        int nameW = Math.Min(Measure(g, tip.Title, _bold) + 2, Math.Max(0, right - pad - Px(90)));
-        Draw(g, tip.Title, _bold, p.Text, pad, ty, nameW);
-        if (status.Value != null)
-        {
-            int sx = pad + nameW + Px(10), dot = Px(8);
-            var col = status.Color ?? p.Muted;
-            using (var b = new SolidBrush(col))
+            using (var raised = new SolidBrush(p.Raised)) g.FillRectangle(raised, 0, 0, Width, hh);
+            g.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            if (!_collapsed) g.DrawLine(border, 0, hh - 1, Width, hh - 1);
+            _hits.Add((new Rectangle(0, 0, Width, hh), Hit.Header, default));
+            int btn = hh - Px(8);
+            var collapse = new Rectangle(Width - pad - btn, (hh - btn) / 2, btn, btn);
+            DrawButton(g, collapse, _collapsed ? Icons.ShowUp : Icons.HideDown, Hit.Collapse, p.Muted);
+            int right = collapse.Left - Px(4);
+            if (_inst is { IsEc2: true, IsSaved: false })
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.FillEllipse(b, sx, (hh - dot) / 2, dot, dot);
-                g.SmoothingMode = SmoothingMode.Default;
+                var open = new Rectangle(right - btn, collapse.Top, btn, btn);
+                DrawButton(g, open, Icons.Undock, Hit.Open, p.Muted);
+                right = open.Left - Px(4);
             }
-            Draw(g, status.Value, Font, col, sx + dot + Px(6), ty, right - sx - dot - Px(6));
+            int ty = (hh - Font.Height) / 2;
+            if (_inst == null)
+            {
+                Draw(g, "Select a server to see its details here", Font, p.Muted, pad, ty, right - pad);
+                return;
+            }
+            var status = tip.Rows.FirstOrDefault(r => r.Label == "Status");
+            int nameW = Math.Min(Measure(g, tip.Title, _bold) + 2, Math.Max(0, right - pad - Px(90)));
+            Draw(g, tip.Title, _bold, p.Text, pad, ty, nameW);
+            if (status.Value != null)
+            {
+                int sx = pad + nameW + Px(10), dot = Px(8);
+                var col = status.Color ?? p.Muted;
+                using (var b = new SolidBrush(col))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.FillEllipse(b, sx, (hh - dot) / 2, dot, dot);
+                    g.SmoothingMode = SmoothingMode.Default;
+                }
+                Draw(g, status.Value, Font, col, sx + dot + Px(6), ty, right - sx - dot - Px(6));
+            }
         }
+        _bar = _thumb = Rectangle.Empty;
+        Header();
+        if (_inst == null) return;
         if (_collapsed) return;
 
-        // ---- body
-        g.SetClip(new Rectangle(1, hh, Width - 2, Height - hh - 1));
-        int x = pad, y = hh + pad, w = Width - 2 * pad;
+        // ---- body: drawn moved up by the scroll position, clipped below the header; room kept for the scroll bar
+        int view = Height - hh - 1;
+        bool scrolls = _contentHeight > view;
+        int barW = scrolls ? Px(8) : 0;
+        _scroll = Math.Clamp(_scroll, 0, Math.Max(0, _contentHeight - view));
+        g.SetClip(new Rectangle(1, hh, Width - 2, view));
+        int x = pad, y = hh + pad - _scroll, w = Width - 2 * pad - (scrolls ? barW + Px(4) : 0);
         int lineH = Font.Height + Px(3);
         var rows = tip.Rows.Where(r => r.Label is not ("Status" or "EC2 state")).ToList();
         bool ec2 = _inst.IsEc2 && !_inst.IsSaved;
@@ -321,7 +338,7 @@ internal sealed class ServerPanel : Control
             if (c.Shot != null) Draw(g, $"Screen {Ago(c.ShotAt)} · click to enlarge", _small, p.Muted, x, capY, tw);
             int bottom = capY + _small.Height;
 
-            int fx = thumb.Right + Px(12), fw = Width - pad - fx;
+            int fx = thumb.Right + Px(12), fw = x + w - fx;
             int fy = y;
             var up = rows.FirstOrDefault(r => r.Label is "Running for" or "Stopped for");
             var facts = new List<(string Label, string Value)>();
@@ -413,14 +430,14 @@ internal sealed class ServerPanel : Control
             y += lineH + Px(6);
         }
 
-        // ---- tags last: the first thing to go when the panel is short
-        if (tip.Tags.Count > 0)
+        // ---- tags last: the first thing to go when the panel is short. Not the Name tag: it's the header already.
+        var tags = tip.Tags.Where(t => !string.Equals(t.Key, "Name", StringComparison.Ordinal)).ToList();
+        if (tags.Count > 0)
         {
             g.DrawLine(border, x, y, x + w, y);
             y += Px(8);
-            foreach (var (key, value) in tip.Tags)
+            foreach (var (key, value) in tags)
             {
-                if (y > Height) break;
                 Draw(g, key, Font, p.Muted, x, y, labelW - Px(6));
                 Draw(g, value, Font, p.Text, x + labelW, y, w - labelW);
                 y += lineH;
@@ -429,10 +446,75 @@ internal sealed class ServerPanel : Control
         if (!string.IsNullOrWhiteSpace(tip.Note))
         {
             y += Px(4);
-            TextRenderer.DrawText(g, tip.Note.Trim(), Font, new Rectangle(x, y, w, Math.Max(0, Height - y)), p.Muted,
-                TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            const TextFormatFlags wrap = TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak | TextFormatFlags.NoPadding;
+            int noteH = TextRenderer.MeasureText(g, tip.Note.Trim(), Font, new Size(w, int.MaxValue), wrap).Height;
+            TextRenderer.DrawText(g, tip.Note.Trim(), Font, new Rectangle(x, y, w, noteH), p.Muted, wrap);
+            y += noteH;
+        }
+
+        // how tall it all is decides the scroll bar; if that changed (other details, a resize), draw again
+        int content = y + _scroll + pad - hh;
+        if (content != _contentHeight)
+        {
+            bool changesBar = content > view != scrolls;
+            _contentHeight = content;
+            if (changesBar || _scroll > Math.Max(0, content - view)) { g.ResetClip(); Header(); Invalidate(); return; }
+        }
+        if (scrolls)
+        {
+            _bar = new Rectangle(Width - barW - Px(3), hh + Px(3), barW, view - Px(6));
+            int thumbH = Math.Max(Px(24), _bar.Height * view / _contentHeight);
+            int range = Math.Max(1, _contentHeight - view);
+            _thumb = new Rectangle(_bar.X, _bar.Y + (_bar.Height - thumbH) * _scroll / range, barW, thumbH);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var track = new SolidBrush(p.Raised)) using (var path = Upright(_bar)) g.FillPath(track, path);
+            using (var thumbBrush = new SolidBrush(_dragging || _barHover ? p.AccentFore : p.Muted))
+            using (var path = Upright(_thumb))
+                g.FillPath(thumbBrush, path);
+            g.SmoothingMode = SmoothingMode.Default;
         }
         g.ResetClip();
+        if (_scroll > 0) Header();   // over anything scrolled up beneath it
+    }
+
+    private void ScrollTo(int value)
+    {
+        int max = Math.Max(0, _contentHeight - (Height - HeaderHeight - 1));
+        value = Math.Clamp(value, 0, max);
+        if (value == _scroll) return;
+        _scroll = value;
+        Invalidate();
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (_collapsed || _bar.IsEmpty) return;
+        ScrollTo(_scroll - e.Delta * (Font.Height + Px(3)) * 3 / 120);   // three lines a notch
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left || _bar.IsEmpty || !_bar.Contains(e.Location) && !_thumb.Contains(e.Location)) return;
+        if (_thumb.Contains(e.Location))
+        {
+            _dragging = true;
+            _dragFromY = e.Y;
+            _dragFromScroll = _scroll;
+            Capture = true;
+        }
+        else ScrollTo(_scroll + (e.Y < _thumb.Top ? -1 : 1) * (Height - HeaderHeight) * 9 / 10);   // a page up or down
+        Invalidate();
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (!_dragging) return;
+        _dragging = false;
+        Capture = false;
+        Invalidate();
     }
 
     private void DrawButton(Graphics g, Rectangle r, string glyph, Hit hit, Color color)
@@ -537,6 +619,17 @@ internal sealed class ServerPanel : Control
         g.SmoothingMode = SmoothingMode.Default;
     }
 
+    /// <summary>A vertical pill (the scroll bar): round at the top and bottom.</summary>
+    private static GraphicsPath Upright(Rectangle r)
+    {
+        int d = r.Width;
+        var path = new GraphicsPath();
+        path.AddArc(r.X, r.Y, d - 1, d - 1, 180, 180);
+        path.AddArc(r.X, r.Bottom - d, d - 1, d - 1, 0, 180);
+        path.CloseFigure();
+        return path;
+    }
+
     private static GraphicsPath Rounded(Rectangle r, int radius)
     {
         int d = radius * 2;
@@ -551,14 +644,23 @@ internal sealed class ServerPanel : Control
 
     private (Hit Hit, ServerPage Page) HitAt(Point pt)
     {
+        bool inBody = pt.Y >= HeaderHeight && !_bar.Contains(pt);
         foreach (var (rect, hit, page) in _hits)
-            if (hit != Hit.Header && rect.Contains(pt)) return (hit, page);
+            if (hit != Hit.Header && rect.Contains(pt) && (inBody || hit is Hit.Open or Hit.Collapse)) return (hit, page);
         return _hits.Any(h => h.Hit == Hit.Header && h.Rect.Contains(pt)) ? (Hit.Header, default) : (Hit.None, default);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (_dragging)
+        {
+            int travel = Math.Max(1, _bar.Height - _thumb.Height);
+            ScrollTo(_dragFromScroll + (e.Y - _dragFromY) * (_contentHeight - (Height - HeaderHeight - 1)) / travel);
+            return;
+        }
+        bool overBar = !_bar.IsEmpty && _bar.Contains(e.Location);
+        if (overBar != _barHover) { _barHover = overBar; Invalidate(); }
         var hit = HitAt(e.Location);
         Cursor = hit.Hit is Hit.None ? Cursors.Default : Cursors.Hand;
         if (hit != _hover) { _hover = hit; Invalidate(); }
@@ -571,7 +673,8 @@ internal sealed class ServerPanel : Control
             _ => "",
         };
         // over a line that didn't fit (the server's name in the header too): the whole line
-        if (hit.Hit is Hit.None or Hit.Header && _clipped.FirstOrDefault(c => c.Rect.Contains(e.Location)).Text is { } full)
+        if (hit.Hit is Hit.None or Hit.Header && !overBar && _clipped.FirstOrDefault(c => c.Rect.Contains(e.Location) &&
+                (c.Rect.Top < HeaderHeight) == (e.Y < HeaderHeight)).Text is { } full)
             text = full;
         if (text != _tipText) { _tipText = text; _tip.SetToolTip(this, text); }
     }
@@ -579,7 +682,7 @@ internal sealed class ServerPanel : Control
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (_hover.Hit != Hit.None) { _hover = (Hit.None, default); Invalidate(); }
+        if (_hover.Hit != Hit.None || _barHover) { _hover = (Hit.None, default); _barHover = false; Invalidate(); }
     }
 
     protected override async void OnMouseClick(MouseEventArgs e)
