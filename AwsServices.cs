@@ -596,7 +596,17 @@ internal static class InventoryService
             Managed = m != null,
             State = e?.State?.Name?.Value ?? "",
             Tags = string.Join("; ", tags.Select(t => $"{t.Key}={t.Value}")),
+            Started = e?.LaunchTime is DateTime launched ? launched.ToUniversalTime() : null,
+            Stopped = e?.State?.Name?.Value == "stopped" ? StoppedAt(e.StateTransitionReason) : null,
         };
+    }
+
+    /// <summary>EC2 puts the time in the reason: "User initiated (2026-11-28 08:12:04 GMT)". Null when it doesn't.</summary>
+    internal static DateTime? StoppedAt(string reason)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(reason ?? "", @"\((\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) GMT\)");
+        return match.Success && DateTime.TryParseExact(match.Groups[1].Value, "yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var at) ? at : null;
     }
 
     private static async Task<List<Ssm.InstanceInformation>> ListManagedAsync(AmazonSimpleSystemsManagementClient ssm)

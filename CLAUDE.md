@@ -452,7 +452,7 @@ commands by `$LASTEXITCODE`, never by stderr (9.1). Parse-check with
     to count real tabs only (use `base.TabCount` for the raw count inside the class), `KeepPlusLast` adds/moves/removes
     it (keeping the selected tab), it's never selected (`OnSelectedIndexChanged` redirects), and clicks on its slot are
     handled in WndProc. Outside the class, use the strip as `ThemedTabControl`, never as a plain `TabControl` (that
-    would count the + tab). Repaint fully on WM_HSCROLL (Windows shifts pixels when scrolling). **Setting `ItemSize` re-enters
+    would count the + tab). **Take a tab out of a strip with `ThemedTabControl.RemoveTab(page)`, never `TabPages.Remove`** (3.31.0): a plain removal of the selected tab leaves none chosen, so Windows selects the first tab and scrolls back to the start; `RemoveTab` selects the right-hand neighbour (left if last) first and restores the scroll position (`FirstVisibleTab` / `ScrollTo`, again after `KeepPlusLast`). Repaint fully on WM_HSCROLL (Windows shifts pixels when scrolling). **Setting `ItemSize` re-enters
     `OnResize`** (the tab control nudges its size by a pixel to re-lay out), so `UpdateTabWidths` guards against
     re-entry; without it, the app died at start-up with a stack overflow (no log, no dialog). **Open menus with `Theme.ShowMenuOnScreen(menu, screenPoint)`**, not `menu.Show(...)`:
     WinForms lets a menu run onto the next screen when opened near a screen edge.

@@ -1117,19 +1117,59 @@ internal sealed class ThemedTabControl : TabControl
     /// </summary>
     private bool ScrollTabs(int steps)
     {
-        if (!IsHandleCreated || steps == 0) return false;
+        if (steps == 0) return false;
+        int pos = FirstVisibleTab();
+        if (pos < 0) return false;
+        ScrollTo(pos + steps);
+        return true;
+    }
+
+    /// <summary>The first tab in view when the tabs overflow (the scroll arrows' position), else -1.</summary>
+    private int FirstVisibleTab()
+    {
+        if (!IsHandleCreated) return -1;
         IntPtr h = FindWindowEx(Handle, IntPtr.Zero, "msctls_updown32", null);
-        if (h == IntPtr.Zero || !IsWindowVisible(h)) return false;
+        if (h == IntPtr.Zero || !IsWindowVisible(h)) return -1;
+        return (int)SendMessagePtr(h, UDM_GETPOS32, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    /// <summary>Scrolls so the given tab is the first in view (limited to what the arrows allow).</summary>
+    private void ScrollTo(int first)
+    {
+        if (!IsHandleCreated || IsDisposed) return;
+        IntPtr h = FindWindowEx(Handle, IntPtr.Zero, "msctls_updown32", null);
+        if (h == IntPtr.Zero || !IsWindowVisible(h)) return;
         SendMessageInts(h, UDM_GETRANGE32, out int low, out int high);
         int pos = (int)SendMessagePtr(h, UDM_GETPOS32, IntPtr.Zero, IntPtr.Zero);
-        int next = Math.Clamp(pos + steps, Math.Min(low, high), Math.Max(low, high));
-        if (next == pos) return true;
+        int next = Math.Clamp(first, Math.Min(low, high), Math.Max(low, high));
+        if (next == pos) return;
         SendMessagePtr(h, UDM_SETPOS32, IntPtr.Zero, (IntPtr)next);
         // the same message the arrows send the tab control when clicked
         SendMessagePtr(Handle, WM_HSCROLL, (IntPtr)((next << 16) | SB_THUMBPOSITION), h);
         Invalidate();
         InvalidateRect(h, IntPtr.Zero, true);
-        return true;
+    }
+
+    /// <summary>
+    /// Takes a tab out of the strip (closed, docked, undocked or popped out) the way browsers do: if it was the selected
+    /// tab, its right-hand neighbour is selected (the left one if it was last), and the strip stays scrolled where it
+    /// was. A plain TabPages.Remove left no tab chosen, so Windows fell back to the first tab and scrolled to the start.
+    /// </summary>
+    public void RemoveTab(TabPage page)
+    {
+        int index = TabPages.IndexOf(page);
+        if (index < 0 || page == _plusPage) return;
+        if (SelectedTab == page && TabCount > 1)
+            SelectedIndex = index + 1 < TabCount ? index + 1 : index - 1;   // TabCount = real tabs; the + is after them
+        // read after selecting: bringing the neighbour into view may itself have scrolled a step
+        int first = FirstVisibleTab();
+        TabPages.Remove(page);
+        if (first < 0) return;
+        // a tab left of the view leaving moves everything a place left; keep the same tabs in view
+        int keep = index < first ? first - 1 : first;
+        ScrollTo(keep);
+        // and again once the + slot and the tab widths have been re-done (queued by OnControlRemoved, which runs first)
+        if (IsHandleCreated) BeginInvoke(new Action(() => ScrollTo(keep)));
     }
 
     private ArrowsSkin _arrows;

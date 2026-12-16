@@ -686,7 +686,7 @@ internal sealed class MainForm : Form
         _placeholderMenu.Items.Add("Close tab", null, (_, _) =>
         {
             if (_placeholderTarget == null || !_placeholders.Remove(_placeholderTarget)) return;
-            _tabs.TabPages.Remove(_placeholderTarget);
+            _tabs.RemoveTab(_placeholderTarget);
             _placeholderTarget.Dispose();
             UpdateMainTabsVisibility();
         });
@@ -847,7 +847,7 @@ internal sealed class MainForm : Form
         {
             if (_placeholders.Remove(page))
             {
-                _tabs.TabPages.Remove(page);
+                _tabs.RemoveTab(page);
                 page.Dispose();
                 UpdateMainTabsVisibility();
                 return;
@@ -1708,7 +1708,7 @@ internal sealed class MainForm : Form
     private void DockSession(Session s)
     {
         if (s?.Term == null || s.Docked) return;
-        _tabs.TabPages.Remove(s.Page);
+        _tabs.RemoveTab(s.Page);
         s.Docked = true;
         _dockTabs.TabPages.Add(s.Page);
         _dockTabs.SelectedTab = s.Page;
@@ -1721,7 +1721,7 @@ internal sealed class MainForm : Form
     private void UndockSession(Session s)
     {
         if (s == null || !s.Docked) return;
-        _dockTabs.TabPages.Remove(s.Page);
+        _dockTabs.RemoveTab(s.Page);
         s.Docked = false;
         _tabs.TabPages.Add(s.Page);
         _tabs.SelectedTab = s.Page;
@@ -1837,7 +1837,7 @@ internal sealed class MainForm : Form
             return;
         }
         s.Popout = window;
-        strip.TabPages.Remove(s.Page);
+        strip.RemoveTab(s.Page);
         UpdateMainTabsVisibility();
         if (_dockTabs.TabCount == 0) ShowDock(false); else UpdateDockTitle();
         Log.Write($"Popped out {s.Inst.Name} ({s.Kind})");
@@ -3802,7 +3802,7 @@ internal sealed class MainForm : Form
         try { s.Web?.Dispose(); } catch { }
         try { s.Vnc?.Dispose(); } catch { }
         if (s.Inst?.Saved != null) _adHocPasswords.Remove(s.Inst.Saved.Id);
-        try { (s.Docked ? _dockTabs : _tabs).TabPages.Remove(s.Page); } catch { }
+        try { (s.Docked ? _dockTabs : _tabs).RemoveTab(s.Page); } catch { }
         if (s.Popout != null)
         {
             var window = s.Popout;
@@ -5001,6 +5001,11 @@ internal sealed class MainForm : Form
         }
         tip.Subtitle = string.Join("  ·  ", new[] { i.Type, i.OsFull }.Where(x => !string.IsNullOrWhiteSpace(x)));
         tip.Rows.Add(("Status", status, StatusColor(status)));
+        // how long since EC2 last started it (a restart inside Windows or Linux doesn't reset this), or since it stopped
+        if (i.State == "running" && i.Started is DateTime started)
+            tip.Rows.Add(("Running for", $"{Uptime.Span(DateTime.UtcNow - started)}  (started {Uptime.When(started)})", null));
+        else if (i.State == "stopped" && i.Stopped is DateTime stopped)
+            tip.Rows.Add(("Stopped for", $"{Uptime.Span(DateTime.UtcNow - stopped)}  (since {Uptime.When(stopped)})", null));
         tip.Rows.Add(("Instance ID", i.Id, null));
         // a non-EC2 machine's address is whatever its SSM agent reports, so not necessarily a private one
         if (!string.IsNullOrEmpty(i.Ip)) tip.Rows.Add((i.IsEc2 ? "Private IP" : "IP address", i.Ip, null));

@@ -3,6 +3,17 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.31.0 (2026-12-10)
+
+- Server tooltips (the server list, and AWS tabs) show how long a server has been running and when it was started,
+  or how long it has been stopped. The time comes from EC2 (when it last started the server), so a restart from
+  inside Windows or Linux, or a Reboot, doesn't reset it; only a stop and start does. Nothing extra is read from AWS.
+- Fixed: closing the tab you were on selected the first tab and scrolled the tab strip back to the start, losing your
+  place when there are more tabs than fit. Nothing chose which tab to show next, so Windows fell back to the first one.
+  Now the tab to its right is selected (the one to its left if it was the last tab), as in a web browser, and the
+  strip stays scrolled where it was. Closing a tab you're not on keeps your tab and the strip where they are. The same
+  applies to the docked terminal panel, and when a tab is docked, undocked or popped out to its own window.
+
 ## 3.30.0 (2026-12-09)
 
 - New page in the Server window: **Inside the server**. It shows what's happening inside the operating system without

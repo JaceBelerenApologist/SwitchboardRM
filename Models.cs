@@ -17,6 +17,8 @@ internal sealed class Instance
     public string Ping = "";       // Systems Manager agent: "Online", "ConnectionLost", ... ("" = not managed)
     public string State = "";      // EC2: "running", "stopped", "pending", "stopping", ... ("" = not an EC2 instance)
     public string Tags = "";
+    public DateTime? Started;      // EC2: when it was last started (LaunchTime, UTC); a restart inside the OS doesn't change it
+    public DateTime? Stopped;      // EC2: when it was stopped (from the state change reason, UTC), if EC2 says
     public bool Managed;           // known to Systems Manager (has the agent registered)
     public SavedConnection Saved;  // set for a saved RDP connection (not an AWS machine)
 
@@ -330,4 +332,27 @@ internal sealed class LaunchDefault
     public string InstanceType { get; set; } = "";
     public string KeyName { get; set; } = "";
     public string DiskType { get; set; } = "";
+}
+
+/// <summary>Durations and times for the server tooltip: "12 days 4 h", "5 h 12 min", "35 min"; "28 Nov 08:12".</summary>
+internal static class Uptime
+{
+    public static string Span(TimeSpan span)
+    {
+        if (span < TimeSpan.Zero) span = TimeSpan.Zero;
+        if (span.TotalDays >= 1)
+        {
+            int days = (int)span.TotalDays;
+            return $"{days} day{(days == 1 ? "" : "s")}{(span.Hours > 0 ? $" {span.Hours} h" : "")}";
+        }
+        if (span.TotalHours >= 1) return $"{(int)span.TotalHours} h{(span.Minutes > 0 ? $" {span.Minutes} min" : "")}";
+        return $"{Math.Max(1, (int)span.TotalMinutes)} min";
+    }
+
+    /// <summary>Local time; the year only when it isn't this year.</summary>
+    public static string When(DateTime utc)
+    {
+        var local = utc.ToLocalTime();
+        return local.ToString(local.Year == DateTime.Now.Year ? "d MMM HH:mm" : "d MMM yyyy HH:mm");
+    }
 }
