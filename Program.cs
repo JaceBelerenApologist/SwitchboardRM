@@ -100,7 +100,7 @@ internal sealed class StartupContext : ApplicationContext
         try
         {
             var settings = _main.Settings;   // the main window's copy: it saves its settings later, list and all
-            var profiles = settings.SignedInProfiles.Append(settings.Profile).Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+            var profiles = Aws.ProfilesToSignOut(settings.SignedInProfiles, settings.Profile, Aws.KindOf);
             if (!settings.SignOutOnClose || profiles.Count == 0)
             {
                 Log.Write("The last run didn't close cleanly (sign-out on close is off, so nothing to clean up)");

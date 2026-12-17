@@ -16,6 +16,14 @@ using Sts = Amazon.SecurityToken.Model;
 
 namespace SwitchboardRM;
 
+/// <summary>
+/// How a profile gets its AWS keys. Microsoft = Switchboard's own Entra sign-in (azure_* settings, aws-azure-login's
+/// names); Sso = IAM Identity Center (aws sso login); Other = anything else the AWS SDK can use as it is: access keys,
+/// a role (role_arn, with or without MFA), credential_process, or keys another tool wrote. Switchboard never signs in
+/// or out for Other profiles: Sign in only checks who the keys belong to.
+/// </summary>
+internal enum ProfileKind { Microsoft, Sso, Other }
+
 /// <summary>Profiles, credentials and error text, read the same way the AWS CLI reads them (~/.aws/config and credentials).</summary>
 internal static class Aws
 {
@@ -79,11 +87,147 @@ internal static class Aws
         catch { return false; }
     }
 
-    /// <summary>Fresh credentials for the profile. Read every time so a new sign-in is picked up straight away.</summary>
+    /// <summary>Which kind of sign-in the profile uses (see ProfileKind).</summary>
+    public static ProfileKind KindOf(string profile) =>
+        ConfigValue(profile, "azure_tenant_id").Length > 0 ? ProfileKind.Microsoft
+        : IsSsoProfile(profile) ? ProfileKind.Sso
+        : ProfileKind.Other;
+
+    /// <summary>One value from a profile's [name] section of ~/.aws/credentials, or "".</summary>
+    public static string CredentialsValue(string profile, string key)
+    {
+        try
+        {
+            if (!File.Exists(CredentialsPath)) return "";
+            string name = Name(profile);
+            bool inSection = false;
+            foreach (var raw in File.ReadLines(CredentialsPath))
+            {
+                string line = raw.Trim();
+                if (line.StartsWith('[') && line.EndsWith(']')) { inSection = SameHeader(line[1..^1].Trim(), name); continue; }
+                if (!inSection) continue;
+                int eq = line.IndexOf('=');
+                if (eq > 0 && line[..eq].Trim().Equals(key, StringComparison.OrdinalIgnoreCase)) return line[(eq + 1)..].Trim();
+            }
+        }
+        catch (Exception ex) { Log.Write($"Could not read {key}: " + ex.Message); }
+        return "";
+    }
+
+    private static string AnyValue(string profile, string key) =>
+        ConfigValue(profile, key) is { Length: > 0 } v ? v : CredentialsValue(profile, key);
+
+    /// <summary>Where an Other profile's keys come from, as the user would recognise it.</summary>
+    internal enum KeySource { None, AccessKeys, TemporaryKeys, Role, Process }
+
+    public static KeySource SourceOf(string profile)
+    {
+        if (AnyValue(profile, "credential_process").Length > 0) return KeySource.Process;
+        if (AnyValue(profile, "role_arn").Length > 0) return KeySource.Role;
+        if (CredentialsValue(profile, "aws_access_key_id").Length > 0 || ConfigValue(profile, "aws_access_key_id").Length > 0)
+            return AnyValue(profile, "aws_session_token").Length > 0 ? KeySource.TemporaryKeys : KeySource.AccessKeys;
+        return KeySource.None;
+    }
+
+    /// <summary>A short description of an Other profile's keys, for messages and tooltips.</summary>
+    public static string DescribeSource(string profile) => SourceOf(profile) switch
+    {
+        KeySource.Process => "keys from a program (credential_process)",
+        KeySource.Role => "the role " + AnyValue(profile, "role_arn") + (AnyValue(profile, "mfa_serial").Length > 0 ? " with an MFA code" : ""),
+        KeySource.TemporaryKeys => "temporary keys written by another sign-in tool",
+        KeySource.AccessKeys => "access keys",
+        _ => "no keys",
+    };
+
+    /// <summary>
+    /// The profiles to sign out when Switchboard closes (or after a crash): only ones Switchboard signed in itself
+    /// (recorded when its Microsoft sign-in or "aws sso login" succeeded), plus the current profile when it's a Microsoft
+    /// one (its keys are always Switchboard's). Never Other profiles: their keys belong to whoever wrote them, and
+    /// removing them would sign the user's other tools out too.
+    /// </summary>
+    public static List<string> ProfilesToSignOut(IEnumerable<string> signedInBySwitchboard, string current, Func<string, ProfileKind> kindOf)
+    {
+        var list = signedInBySwitchboard.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+        if (!string.IsNullOrWhiteSpace(current) && kindOf(current) == ProfileKind.Microsoft) list.Add(current);
+        return list.Distinct(StringComparer.Ordinal).Where(p => kindOf(p) != ProfileKind.Other).ToList();
+    }
+
+    // ---- MFA for assume-role profiles (role_arn + mfa_serial)
+
+    /// <summary>
+    /// Asks the user for an MFA code: (profile, MFA device serial) → the code, or null if they cancelled. Set by the
+    /// main window. Called from whichever thread needs credentials.
+    /// </summary>
+    public static Func<string, string, string> MfaCodePrompt;
+
+    private static readonly AsyncLocal<bool> _quiet = new();
+
+    /// <summary>
+    /// Background work (the periodic sign-in check, the start-up check, automatic refresh) runs inside this, so an
+    /// MFA profile whose role session ran out fails quietly instead of popping up a code prompt nobody asked for.
+    /// </summary>
+    public static IDisposable Quietly()
+    {
+        bool before = _quiet.Value;
+        _quiet.Value = true;
+        return new Restore(() => _quiet.Value = before);
+    }
+
+    private sealed class Restore(Action undo) : IDisposable { public void Dispose() => undo(); }
+
+    public const string MfaNeeded = "Sign-in needed: this profile's role needs an MFA code (click Sign in).";
+
+    // MFA profiles' credentials are kept (per profile, until the AWS files change): each new set would ask for a code,
+    // and the SDK object refreshes the role session itself (asking again only when it runs out)
+    private static readonly Dictionary<string, (AWSCredentials Creds, DateTime Config, DateTime Keys)> _mfaCreds = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, DateTime> _mfaCancelled = new(StringComparer.Ordinal);
+
+    private static DateTime Stamp(string path) { try { return File.Exists(path) ? File.GetLastWriteTimeUtc(path) : DateTime.MinValue; } catch { return DateTime.MinValue; } }
+
+    /// <summary>Forget a profile's kept MFA credentials and a recent "cancelled" (Sign in / Sign out start afresh).</summary>
+    public static void ForgetMfa(string profile)
+    {
+        lock (_mfaCreds) { _mfaCreds.Remove(Name(profile)); _mfaCancelled.Remove(Name(profile)); }
+    }
+
+    /// <summary>
+    /// Credentials for the profile. Read every time so a new sign-in is picked up straight away, except for a role
+    /// with MFA, whose credentials are kept so the code is asked for once per role session, not on every call.
+    /// </summary>
     public static AWSCredentials Credentials(string profile)
     {
-        if (new CredentialProfileStoreChain().TryGetAWSCredentials(Name(profile), out var creds)) return creds;
-        throw new AmazonClientException($"Profile '{Name(profile)}' was not found or has no credentials. Sign in first.");
+        string name = Name(profile);
+        DateTime config = Stamp(ConfigPath), keys = Stamp(CredentialsPath);
+        lock (_mfaCreds)
+            if (_mfaCreds.TryGetValue(name, out var kept) && kept.Config == config && kept.Keys == keys) return kept.Creds;
+
+        if (!new CredentialProfileStoreChain().TryGetAWSCredentials(name, out var creds))
+            throw new AmazonClientException($"Profile '{name}' was not found or has no credentials. Sign in first.");
+        if (creds is AssumeRoleAWSCredentials role && role.Options is { } options && !string.IsNullOrEmpty(options.MfaSerialNumber))
+        {
+            string serial = options.MfaSerialNumber;
+            options.MfaTokenCodeCallback = () => AskMfaCode(name, serial);
+            lock (_mfaCreds)
+            {
+                if (_mfaCreds.TryGetValue(name, out var raced) && raced.Config == config && raced.Keys == keys) return raced.Creds;
+                _mfaCreds[name] = (creds, config, keys);
+            }
+        }
+        return creds;
+    }
+
+    private static string AskMfaCode(string name, string serial)
+    {
+        if (_quiet.Value) throw new AmazonClientException(MfaNeeded);
+        lock (_mfaCreds)
+            // cancelled moments ago: don't ask again for each of the calls that were waiting (one per region ...)
+            if (_mfaCancelled.TryGetValue(name, out var at) && DateTime.UtcNow - at < TimeSpan.FromSeconds(20))
+                throw new AmazonClientException(MfaNeeded);
+        string code = MfaCodePrompt?.Invoke(name, serial);
+        if (!string.IsNullOrWhiteSpace(code)) return code.Trim();
+        lock (_mfaCreds) _mfaCancelled[name] = DateTime.UtcNow;
+        Log.Write($"MFA code for {name}: cancelled");
+        throw new AmazonClientException(MfaNeeded);
     }
 
     /// <summary>
@@ -282,6 +426,8 @@ internal static class Aws
     public static async Task<string> SignOutAsync(string profile)
     {
         string name = Name(profile);
+        ForgetMfa(name);
+        if (KindOf(name) == ProfileKind.Other) return $"{name} uses {DescribeSource(name)}, which Switchboard doesn't sign out";
         if (IsSsoProfile(name))
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -519,10 +665,27 @@ internal static class Aws
         catch (Exception ex) { return (null, Describe(ex)); }
     }
 
+    /// <summary>
+    /// The error that says what went wrong: inside an AggregateException, and inside the SDK's "Error calling AssumeRole
+    /// for role ..." wrapper (a role profile), which hides the real reason: a wrong MFA code, a role that can't be
+    /// assumed, or Switchboard's own "needs an MFA code".
+    /// </summary>
+    private static Exception Unwrap(Exception ex)
+    {
+        for (int i = 0; i < 5 && ex != null; i++)
+        {
+            if (ex is AggregateException { InnerException: not null } ag) { ex = ag.InnerException; continue; }
+            if (ex is AmazonClientException && ex.InnerException != null &&
+                ex.Message.StartsWith("Error calling AssumeRole", StringComparison.Ordinal)) { ex = ex.InnerException; continue; }
+            break;
+        }
+        return ex;
+    }
+
     /// <summary>Error text that keeps AWS's error code (e.g. "ExpiredToken: ...") so expired sign-ins are recognised.</summary>
     public static string Describe(Exception ex)
     {
-        if (ex is AggregateException { InnerException: not null } ag) ex = ag.InnerException;
+        ex = Unwrap(ex);
         return ex is AmazonServiceException s && !string.IsNullOrEmpty(s.ErrorCode) ? $"{s.ErrorCode}: {s.Message}" : ex.Message;
     }
 
@@ -533,7 +696,7 @@ internal static class Aws
     /// </summary>
     public static string Friendly(Exception ex)
     {
-        if (ex is AggregateException { InnerException: not null } ag) ex = ag.InnerException;
+        ex = Unwrap(ex);
         Log.Write("Error shown to the user: " + (ex is AmazonServiceException ? Describe(ex) : ex.GetType().Name + ": " + ex.Message));
         string code = ex is AmazonServiceException s ? s.ErrorCode ?? "" : "";
         return Summary(code, ex.Message, ex);

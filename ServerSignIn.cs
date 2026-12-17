@@ -66,6 +66,7 @@ internal sealed class ServerSignInForm : Form
     private readonly string _instanceId;
     private readonly bool _windows, _hadPassword;
     private readonly List<Control> _ownControls = new();
+    private readonly SshKeyCombo _key;
 
     public ServerSignInForm(string serverName, string instanceId, bool windows, AppSettings settings, string defaultUser)
     {
@@ -114,6 +115,18 @@ internal sealed class ServerSignInForm : Form
             AddOwn(body, _save);
             AddOwn(body, Muted("Saved for this server only, even if another server has a user with the same name. " +
                                "Not saved: Remote Desktop asks when you connect."));
+        }
+        if (!windows)
+        {
+            // which key SSH uses for this server: independent of the user choice above
+            settings.ServerKeys.TryGetValue(instanceId, out var currentKey);
+            _key = new SshKeyCombo(instanceConnect: instanceId.StartsWith("i-", StringComparison.OrdinalIgnoreCase), currentKey) { Width = FieldWidth + 22 };
+            var keyLabel = Label("SSH key");
+            keyLabel.Margin = new Padding(0, 14, 0, 3);
+            body.Controls.Add(keyLabel);
+            body.Controls.Add(_key);
+            body.Controls.Add(Muted("A one-off key from AWS needs nothing set up on your PC: AWS puts a new key on the server for 60 seconds " +
+                                    "at each connection (the server needs the ec2-instance-connect package; Amazon Linux and Ubuntu have it).", 0));
         }
         body.Controls.Add(_error);
 
@@ -186,6 +199,12 @@ internal sealed class ServerSignInForm : Form
                     return;
                 }
                 ServerSignIn.Set(_settings, _instanceId, user, password);
+            }
+            if (_key != null)
+            {
+                if (_key.Choice.Length == 0) _settings.ServerKeys.Remove(_instanceId);
+                else _settings.ServerKeys[_instanceId] = _key.Choice;
+                _settings.Save();
             }
             DialogResult = DialogResult.OK;
             Close();

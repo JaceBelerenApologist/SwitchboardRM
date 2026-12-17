@@ -206,7 +206,7 @@ internal sealed class PopoutForm : Form
             }
         }
 
-        private int PillWidth => TextRenderer.MeasureText(_badge, BadgeFont, Size.Empty, TextFormatFlags.NoPadding).Width + Px(10);
+        private int PillWidth => ThemedTabControl.BadgeWidth(_badge, BadgeFont, Px);
 
         private int Room => _badge.Length == 0 ? 0 : PillWidth + Px(6);
 

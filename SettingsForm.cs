@@ -733,6 +733,8 @@ internal sealed class SettingsForm : Form
     private readonly ThemedCheckBox _chkDockNew = new()
     { Text = "Open new terminals docked", AutoSize = true, Margin = new Padding(0, 12, 0, 2) };
     private readonly TextBox _txtSshKey = new() { Width = 380 };
+    private readonly ThemedCheckBox _chkInstanceConnect = new()
+    { Text = "AWS (EC2) servers: use a one-off key from AWS instead (EC2 Instance Connect)", AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
     private readonly TextBox _txtProjects = new() { Width = 380 };
     private readonly ThemedCheckBox _chkRestoreTabs = new()
     { Text = "Restore my tabs when Switchboard starts", AutoSize = true, Margin = new Padding(0, 8, 0, 2) };
@@ -748,6 +750,8 @@ internal sealed class SettingsForm : Form
         _txtSshKey.Text = _settings.SshKeyFile ?? "";
         _txtSshKey.PlaceholderText = "Optional; otherwise your ~/.ssh keys and the SSH agent";
         _txtSshKey.TextChanged += (_, _) => { _settings.SshKeyFile = _txtSshKey.Text.Trim(); _settings.Save(); };
+        _chkInstanceConnect.Checked = _settings.SshInstanceConnect;
+        _chkInstanceConnect.CheckedChanged += (_, _) => { _settings.SshInstanceConnect = _chkInstanceConnect.Checked; _settings.Save(); };
 
         var browse = Btn("Browse ...");
         browse.Click += (_, _) =>
@@ -839,6 +843,11 @@ internal sealed class SettingsForm : Form
                   "your ~/.ssh keys and the Windows SSH agent, the same as typing ssh in a terminal."),
             _txtSshKey,
             ButtonRow(browse, clear),
+            _chkInstanceConnect,
+            Muted("Each connection makes a new key, and AWS puts its public half on the server for 60 seconds: nothing " +
+                  "to keep or copy around. The server needs the ec2-instance-connect package (Amazon Linux and Ubuntu " +
+                  "images have it), and you need ec2-instance-connect:SendSSHPublicKey. A server's own key (right-click > " +
+                  "Sign-in for this server) comes first. Tools > SSH keys manages the keys on this PC."),
 
             Heading("Host keys"),
             Muted("ssh asks before trusting a new server and remembers it in ~/.ssh/known_hosts. Servers reached " +

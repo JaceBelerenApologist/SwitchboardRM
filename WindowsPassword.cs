@@ -133,7 +133,7 @@ internal sealed class WindowsPasswordForm : Form
         _key.TextChanged += (_, _) => _decrypt.Enabled = _encrypted != null && _key.Text.Trim().Length > 0;
         _choose.Click += (_, _) => ChooseFile();
         _decrypt.Click += async (_, _) => await DecryptAsync();
-        copy.Click += (_, _) => { if (_password.Text.Length > 0) Clipboard.SetText(_password.Text); };
+        copy.Click += (_, _) => SecureClipboard.Copy(_password.Text);   // out of clipboard history, cleared after 30 s
         _useIt.Click += (_, _) => UseIt();
         Theme.Apply(this, Theme.Current.IsDark);
         _key.Font = Theme.CreateFont("Consolas", 8.5F);
@@ -265,4 +265,138 @@ internal sealed class WindowsPasswordForm : Form
 
     private static Label Muted(string text) =>
         new() { Text = text, AutoSize = true, UseMnemonic = false, Tag = "muted", MaximumSize = new Size(FieldWidth, 0), Margin = new Padding(0, 3, 0, 0) };
+}
+
+/// <summary>
+/// Right-click a Windows EC2 server > Reset password (3.35.0): sets a new password for a local user through Run
+/// Command, without the key pair. The password is encrypted for the server (InsideRunner's one-off key), never put in
+/// a command's parameters, and optionally saved as the server's own sign-in (Credential Manager, this PC only).
+/// Not on domain controllers: they have no local users (Set-LocalUser refuses), and changing a domain account belongs
+/// in the domain's own tools.
+/// </summary>
+internal sealed class ResetServerPasswordForm : Form
+{
+    private readonly string _profile, _region, _instanceId, _serverName;
+    private readonly AppSettings _settings;
+    private readonly TextBox _user = new() { Width = 220 };
+    private readonly TextBox _password = new() { Width = 380, UseSystemPasswordChar = true };
+    private readonly ThemedCheckBox _useForSignIn = new() { Text = "Use it as this server's sign-in (saved in Windows Credential Manager on this PC)", AutoSize = true, Checked = true, Margin = new Padding(0, 12, 0, 0) };
+    private readonly Label _note = new() { AutoSize = true, MaximumSize = new Size(460, 0), Tag = "muted", Margin = new Padding(0, 4, 0, 0) };
+    private readonly Label _error = new() { AutoSize = true, MaximumSize = new Size(460, 0), Tag = "accent", Margin = new Padding(0, 10, 0, 0) };
+    private readonly Button _reset = new() { Text = "Reset password", Tag = "primary", AutoSize = true, MinimumSize = new Size(130, 32), Margin = new Padding(0, 0, 8, 0) };
+    private readonly CancellationTokenSource _cts = new();
+    private bool _busy;
+
+    public bool SignInChanged { get; private set; }
+
+    public ResetServerPasswordForm(string profile, string region, string instanceId, string serverName, AppSettings settings)
+    {
+        _profile = profile; _region = region; _instanceId = instanceId; _serverName = serverName; _settings = settings;
+        Text = $"Reset a password on {serverName}";
+        if (AppIcon.Icon != null) Icon = AppIcon.Icon;
+        Font = new Font("Segoe UI", 9.5F);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MinimizeBox = MaximizeBox = false;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.CenterParent;
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+
+        // the server's own sign-in user if it's a local one (".\name"), else Administrator
+        string current = ServerSignIn.User(settings, instanceId) ?? "";
+        _user.Text = current.StartsWith(@".\", StringComparison.Ordinal) ? current[2..] : "Administrator";
+        _note.Text = "Set through Run Command: the password is encrypted for the server and never sent as a command parameter. " +
+                     "Anyone signed in as this user stays signed in. Needs the server online with the SSM agent connected.";
+        Theme.AddPasswordReveal(_password);
+        _reset.Click += async (_, _) => await ResetAsync();
+        var cancel = new Button { Text = "Cancel", AutoSize = true, MinimumSize = new Size(96, 32), Margin = new Padding(0), DialogResult = DialogResult.Cancel };
+        AcceptButton = _reset;
+        CancelButton = cancel;
+        var buttons = NewServerForm.Row(_reset, cancel);
+        buttons.Margin = new Padding(0, 16, 0, 0);
+
+        Label L(string text, bool first = false) => new() { Text = text, AutoSize = true, Margin = new Padding(0, first ? 0 : 10, 0, 3) };
+        var body = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Padding = new Padding(22, 18, 22, 18) };
+        body.Controls.AddRange(new Control[]
+        {
+            L("Local user", first: true), _user,
+            L("New password"), NewServerForm.Row(_password, PasswordGeneratorForm.DiceButton(settings, _password)),
+            _useForSignIn, _note, _error, buttons,
+        });
+        Controls.Add(body);
+        Theme.Apply(this, Theme.Current.IsDark);
+        UnsavedGuard.Attach(this);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        Theme.ApplyTitleBar(this);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        // the reset is already on its way: closing now would leave the user not knowing the new password
+        if (_busy && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; return; }
+        base.OnFormClosing(e);
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        _password.Text = "";
+        _cts.Cancel();
+        _cts.Dispose();
+        base.OnFormClosed(e);
+    }
+
+    private async Task ResetAsync()
+    {
+        _error.Text = "";
+        string user = _user.Text.Trim(), password = _password.Text;
+        if (!System.Text.RegularExpressions.Regex.IsMatch(user, @"^[^""/\\\[\]:;|=,+*?<>@]{1,20}$"))
+        { _error.Text = "Enter the local user's name (up to 20 characters, without \" / \\ [ ] : ; | = , + * ? < > @)."; return; }
+        if (password.Length == 0) { _error.Text = "Enter the new password, or generate one."; return; }
+        if (!PasswordGen.MeetsWindowsComplexity(password))
+        { _error.Text = "Windows usually refuses this: use at least 8 characters with three of upper case, lower case, digits and symbols."; return; }
+
+        _busy = true;
+        _reset.Enabled = false;
+        UseWaitCursor = true;
+        _error.Tag = "muted";
+        _error.ForeColor = Theme.Current.Muted;
+        _error.Text = $"Changing {user}'s password on {_serverName} ...";
+        try
+        {
+            var runner = new InsideRunner(_profile, _region, _instanceId, windows: true);
+            string output = await runner.RunAsync(InsideScripts.ResetPassword(true, user, unlock: false), _cts.Token, 300, secret: password);
+            if (!output.Contains("The password was changed."))
+            {
+                string why = string.Join(" ", output.Split('\n').Select(l => l.Trim()).Where(l => l.StartsWith('!')).Select(l => l[1..]));
+                throw new InvalidOperationException(why.Length > 0 ? why : "The server didn't confirm the change.");
+            }
+            Log.Write($"Reset password: {user} on {_serverName} ({_instanceId}) changed");
+            if (_useForSignIn.Checked)
+            {
+                ServerSignIn.Set(_settings, _instanceId, @".\" + user, password);
+                SignInChanged = true;
+            }
+            _busy = false;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            _busy = false;
+            Log.Write($"Reset password on {_instanceId} failed: {ex.Message}");
+            _error.Tag = "accent";
+            _error.ForeColor = Theme.Current.AccentFore;
+            string text = ex is InvalidOperationException ? ex.Message : Aws.Friendly(ex);
+            _error.Text = "The password wasn't changed: " + (text.Contains("domain controller", StringComparison.OrdinalIgnoreCase)
+                ? "this server is a domain controller, which has no local users. Change domain accounts in Active Directory."
+                : text);
+            _reset.Enabled = true;
+        }
+        finally { UseWaitCursor = false; }
+    }
 }

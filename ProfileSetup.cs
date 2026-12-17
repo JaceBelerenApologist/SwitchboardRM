@@ -12,20 +12,51 @@ internal static class ProfileSetup
     {
         using var f = new AddProfileForm(Aws.ListProfiles());
         if (f.ShowDialog(owner) != DialogResult.OK) return null;
-
-        // the profile only exists once its settings are saved: cancelling here adds nothing
-        using Form settings = f.Sso ? new SsoProfileForm(f.ProfileName, isNew: true) : new MicrosoftProfileForm(f.ProfileName, isNew: true);
-        if (settings.ShowDialog(owner) != DialogResult.OK) return null;
-        Log.Write($"Added AWS profile {f.ProfileName} ({(f.Sso ? "SSO" : "Microsoft sign-in")})");
-        return f.ProfileName;
+        return Setup(owner, f.ProfileName, f.Choice, isNew: true) ? f.ProfileName : null;
     }
 
-    /// <summary>Edit a profile's sign-in settings: its SSO form if it's an SSO profile, otherwise Microsoft sign-in. True if saved.</summary>
+    /// <summary>The chosen type's settings form for a profile. True if saved.</summary>
+    private static bool Setup(IWin32Window owner, string profile, AddProfileForm.Kind kind, bool isNew)
+    {
+        using Form settings = kind switch
+        {
+            AddProfileForm.Kind.Sso => new SsoProfileForm(profile, isNew),
+            AddProfileForm.Kind.AccessKeys => new AccessKeysProfileForm(profile, isNew),
+            _ => new MicrosoftProfileForm(profile, isNew),
+        };
+        if (settings.ShowDialog(owner) != DialogResult.OK) return false;
+        if (isNew) Log.Write($"Added AWS profile {profile} ({kind})");
+        return true;
+    }
+
+    /// <summary>
+    /// Edit a profile's sign-in settings in the form for its kind: Microsoft, SSO, or access keys. A profile set up
+    /// another way (a role, credential_process, keys another tool writes) is left as it is, with a note saying so; one
+    /// with nothing yet asks which kind it should be. True if saved.
+    /// </summary>
     public static bool Edit(IWin32Window owner, string profile)
     {
         profile = string.IsNullOrWhiteSpace(profile) ? "default" : profile.Trim();
-        using Form f = Aws.IsSsoProfile(profile) ? new SsoProfileForm(profile, isNew: false) : new MicrosoftProfileForm(profile, isNew: false);
-        return f.ShowDialog(owner) == DialogResult.OK;
+        switch (Aws.KindOf(profile))
+        {
+            case ProfileKind.Microsoft: return Setup(owner, profile, AddProfileForm.Kind.Microsoft, isNew: false);
+            case ProfileKind.Sso: return Setup(owner, profile, AddProfileForm.Kind.Sso, isNew: false);
+        }
+        switch (Aws.SourceOf(profile))
+        {
+            case Aws.KeySource.AccessKeys: return Setup(owner, profile, AddProfileForm.Kind.AccessKeys, isNew: false);
+            case Aws.KeySource.None:
+                {
+                    // nothing set up yet: which kind?
+                    using var f = new AddProfileForm(Array.Empty<string>(), profile);
+                    return f.ShowDialog(owner) == DialogResult.OK && Setup(owner, profile, f.Choice, isNew: !Aws.ListProfiles().Contains(profile, StringComparer.OrdinalIgnoreCase));
+                }
+            default:
+                MessageBox.Show(owner, $"The profile {profile} uses {Aws.DescribeSource(profile)}, set up outside Switchboard (in " +
+                                       "~/.aws/config, or by the tool that writes its keys). Switchboard uses it as it is; change it there.",
+                    "Edit profile", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return false;
+        }
     }
 
     /// <summary>Confirm, then delete the profile from this PC's AWS files. True if it was removed.</summary>
@@ -62,8 +93,11 @@ internal static class ProfileSetup
 /// <summary>Name and sign-in type for a new AWS profile.</summary>
 internal sealed class AddProfileForm : Form
 {
+    public enum Kind { Microsoft, Sso, AccessKeys }
     public string ProfileName => _txtName.Text.Trim();
-    public bool Sso => _cboType.SelectedIndex == 1;
+    public Kind Choice => (Kind)Math.Max(0, _cboType.SelectedIndex);
+    private bool Sso => Choice == Kind.Sso;
+    private readonly bool _fixedName;
 
     private readonly TextBox _txtName = new() { Width = 340, PlaceholderText = "e.g. Production, Dev" };
     private readonly ComboBox _cboType = new() { Width = 340, DropDownStyle = ComboBoxStyle.DropDownList };
@@ -74,11 +108,14 @@ internal sealed class AddProfileForm : Form
     };
     private readonly HashSet<string> _existing;
 
-    public AddProfileForm(IEnumerable<string> existing)
+    /// <summary>fixedName: choosing the kind for an existing profile name (Edit profile on a profile with nothing set up).</summary>
+    public AddProfileForm(IEnumerable<string> existing, string fixedName = null)
     {
         _existing = new HashSet<string>(existing, StringComparer.OrdinalIgnoreCase);
+        _fixedName = fixedName != null;
+        if (_fixedName) { _txtName.Text = fixedName; _txtName.ReadOnly = true; }
 
-        Text = "Add AWS profile";
+        Text = _fixedName ? $"Set up {fixedName}" : "Add AWS profile";
         if (AppIcon.Icon != null) Icon = AppIcon.Icon;
         Font = new Font("Segoe UI", 9.5F);
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -88,7 +125,7 @@ internal sealed class AddProfileForm : Form
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
 
-        _cboType.Items.AddRange(new object[] { "Microsoft sign-in (Entra ID)", "AWS IAM Identity Center (SSO)" });
+        _cboType.Items.AddRange(new object[] { "Microsoft sign-in (Entra ID)", "AWS IAM Identity Center (SSO)", "Access keys (IAM user)" });
         _cboType.SelectedIndex = 0;
         _cboType.SelectedIndexChanged += (_, _) => UpdateNote();
         UpdateNote();
@@ -110,7 +147,14 @@ internal sealed class AddProfileForm : Form
         {
             new Label { Text = "Profile name", AutoSize = true, Margin = new Padding(0, 0, 0, 3) }, _txtName,
             new Label { Text = "Sign-in type", AutoSize = true, Margin = new Padding(0, 10, 0, 3) }, _cboType,
-            _lblNote, _lblError, buttons,
+            _lblNote,
+            new Label
+            {
+                Text = "Using a role, saml2aws, aws-vault, Granted or another sign-in tool? Set the profile up with that tool " +
+                       "or in ~/.aws/config: it shows in the profile list by itself, and Switchboard uses its keys as they are.",
+                AutoSize = true, MaximumSize = new Size(340, 0), Tag = "muted", Margin = new Padding(0, 10, 0, 0),
+            },
+            _lblError, buttons,
         });
         Controls.Add(body);
         Theme.Apply(this, Theme.Current.IsDark);
@@ -122,14 +166,19 @@ internal sealed class AddProfileForm : Form
         Theme.ApplyTitleBar(this);
     }
 
-    private void UpdateNote() => _lblNote.Text = Sso
-        ? "Next: your SSO start URL, account and role. Have your AWS access portal details ready."
-        : "Next: your organisation's Entra tenant ID and the AWS app's ID URI (filled in for you if another " +
-          "profile on this PC already has them), plus the account to sign in with.";
+    private void UpdateNote() => _lblNote.Text = Choice switch
+    {
+        Kind.Sso => "Next: your SSO start URL, account and role. Have your AWS access portal details ready.",
+        Kind.AccessKeys => "Next: an IAM user's access key ID and secret access key (IAM > Users > Security credentials). " +
+                           "They're kept in ~/.aws/credentials, as the AWS CLI does.",
+        _ => "Next: your organisation's Entra tenant ID and the AWS app's ID URI (filled in for you if another " +
+             "profile on this PC already has them), plus the account to sign in with.",
+    };
 
     private void TryAdd()
     {
         string name = ProfileName;
+        if (_fixedName) { DialogResult = DialogResult.OK; Close(); return; }
         if (name.Length == 0) { _lblError.Text = "Type a name for the profile."; return; }
         if (!Regex.IsMatch(name, @"^[A-Za-z0-9._-]+$"))
         {

@@ -138,7 +138,7 @@ internal sealed class VolumesForm : Form
         var refresh = Btn("Refresh", 90, async () => await LoadAsync());
         return Page(
             Heading("Volumes", first: true),
-            Row(_volSearch, _volFilter, Spacer(12), refresh),
+            ToolRow(_volSearch, _volFilter, refresh),
             _volList, _volTotals,
             Row(Btn("New volumes ...", 130, async () => await NewVolumesAsync(), primary: true),
                 Btn("Modify ...", 90, async () => await ModifyAsync()),
@@ -156,7 +156,7 @@ internal sealed class VolumesForm : Form
         var refresh = Btn("Refresh", 90, async () => await LoadAsync());
         return Page(
             Heading("Snapshots", first: true),
-            Row(_snapSearch, _snapFilter, Spacer(12), refresh),
+            ToolRow(_snapSearch, _snapFilter, refresh),
             _snapList, _snapTotals,
             Row(Btn("New volume from snapshot ...", 200, async () => await VolumeFromSnapshotAsync(), primary: true),
                 Btn("Copy to another region ...", 180, async () => await CopySnapshotAsync()),
@@ -615,7 +615,28 @@ internal sealed class VolumesForm : Form
         return b;
     }
 
-    private static Control Spacer(int width) => new Panel { Width = width, Height = 1, Margin = new Padding(0) };
+    /// <summary>
+    /// A page's search row: the first box on the heading's left edge, a gap between the others, buttons as tall as the
+    /// drop-down, and everything centred on one line (a text box, a drop-down and a button are each a different height).
+    /// </summary>
+    private static FlowLayoutPanel ToolRow(params Control[] controls)
+    {
+        var row = Row(controls);
+        for (int i = 0; i < controls.Length; i++) controls[i].Margin = new Padding(i == 0 ? 0 : 10, 0, 0, 0);
+        row.Layout += (_, _) =>
+        {
+            int boxHeight = controls.OfType<ComboBox>().Select(c => c.Height).DefaultIfEmpty(0).Max();
+            foreach (var b in controls.OfType<Button>())
+                if (boxHeight > 0 && (b.AutoSize || b.Height != boxHeight)) { b.AutoSize = false; b.MinimumSize = Size.Empty; b.Height = boxHeight; }
+            int tallest = controls.Max(c => c.Height);
+            foreach (var c in controls)
+            {
+                int top = (tallest - c.Height) / 2;
+                if (c.Margin.Top != top) c.Margin = new Padding(c.Margin.Left, top, 0, 0);
+            }
+        };
+        return row;
+    }
 
     private static FlowLayoutPanel Row(params Control[] controls)
     {

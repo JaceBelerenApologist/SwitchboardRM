@@ -3,6 +3,87 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.35.0 (2026-12-17)
+
+- **SSH keys** (new Tools menu): every key in your `.ssh` folder with its type, fingerprint, whether it has a
+  passphrase, is in the Windows SSH agent, and which servers use it. A coloured dot shows its state: green (passphrase,
+  safe), amber (no passphrase: anyone who copies the file can use it), red (other users on the PC can read it, so
+  OpenSSH refuses it, with a *Fix permissions* link).
+  - **Generate key** (ed25519 or RSA 4096) with a passphrase, and add it to the SSH agent in one go; **Import key
+    file** copies a key (an EC2 `.pem`, say) into `.ssh`, readable by you only; add, change or remove a passphrase;
+    **Add to agent**; **Delete**. If the Windows SSH agent is off, it offers to turn it on.
+  - Passphrases are typed into ssh-keygen and ssh-add the way you would, through a hidden console: never on a
+    command line, where other programs could read them.
+  - **Put on AWS servers** adds (or removes) the public key in a user's `authorized_keys` on online Linux servers,
+    through Run Command, creating the file with the right permissions; tick *Use this key for these servers' SSH tabs*
+    and those tabs sign in with it. **Import into EC2** makes it an EC2 key pair in the regions you tick.
+  - Each AWS server (right-click > Sign-in for this server) and each saved SSH connection can have its own key; it's
+    used alone (`IdentitiesOnly`), so other keys don't use up the server's login attempts. The server tooltip shows it.
+- **EC2 Instance Connect** for SSH (optional): Settings > Terminal & SSH, or per server. Each connection (and each
+  reconnect) makes a new key, AWS puts it on the server for 60 seconds, and the key file is deleted within 30
+  seconds: nothing to keep, copy or lose. Needs the server's `ec2-instance-connect` package (Amazon Linux and Ubuntu
+  have it).
+- **Reset a password** (right-click a Windows EC2 server): sets a new password for a local user through Run Command,
+  without the key pair or Remote Desktop, and can save it as the server's sign-in. The password is encrypted for that
+  server and never sent as a command parameter.
+- **Password generator** (Tools menu, and a dice button next to new-password boxes): random characters (length, sets,
+  no look-alikes, no characters that break scripts) or words from the EFF word list, with the strength in bits and
+  whether Windows' complexity rules are met. Copy keeps it out of Windows clipboard history and cloud clipboard and
+  clears it after 30 seconds (also when Switchboard closes). *Get Windows password*'s Copy does the same now. A new
+  password is one click on the circular arrow at the end of the password box (or F5), and the length (or number of
+  words) is set with a slider, its number shown beside it.
+- Sign-in works for people who don't use Microsoft Entra ID. Any profile the AWS CLI can use now works as it is:
+  - **Sign in** on a profile with its own keys (access keys, a role, `credential_process`, or keys written by another
+    sign-in tool such as saml2aws) checks who the keys belong to instead of opening the Microsoft sign-in, and says
+    plainly what to do if they don't work. Background renewal is only tried for Microsoft profiles.
+  - **Add profile** has a third choice, **Access keys (IAM user)**, with a *Check keys* button.
+  - A role that needs **MFA** (`mfa_serial`) asks for the code, then keeps the role's access until it runs out
+    (usually an hour) instead of asking on every call. Background checks never pop up the prompt.
+  - Edit profile opens the right form for each kind of profile, and a profile set up elsewhere is left as it is.
+  - Messages no longer assume Microsoft sign-in, and the README has a *Signing in* section for each method.
+- Fixed: closing Switchboard could sign other tools out. With *Sign out of AWS when Switchboard closes* on, any
+  profile merely found signed in was signed out: an SSO profile got `aws sso logout` (ending the SSO session for the
+  AWS CLI too), and temporary keys another tool wrote were deleted. The cause was that every working profile was
+  recorded as "signed in by Switchboard". Now only profiles Switchboard signed in itself (and the current Microsoft
+  profile) are signed out, and keys it didn't create are never removed, also when you click Sign out.
+- Fixed: in the dark theme, scroll bars stayed light in Settings, the Server window, New server, multi-line boxes
+  (tags, scripts, logs) and the lists that drop down from drop-downs. Windows only draws a window's own scroll bars dark
+  when the app opts in to its dark mode and the style is set once the window exists; the theme set it too early (so it
+  was ignored) and never asked for dark mode. Both are done now.
+- Fixed: the column headers of Port forwards and Volumes and snapshots were white in the dark theme. Those lists used
+  Windows' plain header, which ignores the theme's colours; they now get the same painted header as the server list.
+- Fixed: when a role profile failed, the error only said "Error calling AssumeRole for role ...": the real reason
+  from AWS (a wrong MFA code, a role that can't be assumed) is shown now.
+- Fixed: New server's instance type showed a white list of suggestions while typing. That list is Windows'
+  auto-complete, a window of its own that ignores the theme's colours. Typing now filters the box's own list instead
+  (types containing what you type, those starting with it first), which follows the theme.
+- Fixed: odd alignment in a few places. In Volumes and snapshots, the search box, filter and Refresh sat at different
+  heights; they now line up on one row with the heading. In New server's Network step, Subnet sat lower than Hostname
+  when the account has only one VPC (the hidden VPC row left its gap). In the password generator, "Leave out
+  look-alikes" sat a little right of the A-Z row.
+- New server can launch several identical servers at once: set **How many** (up to 10) next to the name, and they're
+  numbered from it (web gives web-01, web-02 ...; a name already ending in a number counts on from it, so web-05 gives
+  web-05, web-06 ...). Names already used in the region are pointed out. On the Network step, **Spread across
+  availability zones** deals them out over subnets in other zones (the ones named like the chosen subnet are ticked
+  for you). In one subnet they launch together, so either all start or none do; spread, each zone launches on its
+  own, and if one fails the others still start and you're told which didn't. Specific private addresses can only be
+  given to a single server. The review shows the cost of each and the total, and afterwards the new servers are
+  selected in the list.
+- AWS tabs over SSH or VNC now show it in their badge: a split pill, AWS in orange joined to SSH (magenta) or VNC
+  (teal), in place of " · SSH" / " · VNC" after the server's name. AWS tabs over Remote Desktop keep the plain AWS
+  badge, and saved connections keep their RDP / SSH / VNC badges.
+- SSH to AWS servers now uses your own SSH settings: Switchboard gives ssh the server's instance ID as its name, so a
+  `Host i-0abc...` (or `Host i-*`) entry in `~/.ssh/config` applies, for example to pick the key for that server. ssh
+  is still pointed at Switchboard's tunnel, and a ProxyCommand set up there for `aws ssm start-session` is skipped
+  for these connections (the tunnel is already open).
+- The server list's horizontal scroll bar (shown when the columns are wider than the list) is now thin and themed
+  like the vertical one. The mouse wheel scrolls sideways over it, or anywhere in the list with Shift held.
+- Exiting sometimes didn't finish: the window closed, but Switchboard stayed running until its 30-second safety net
+  ended it, so the clean-up after closing the tabs (stopping port forwards, signing out of AWS) was skipped that time.
+  It happened on about 1 exit in 6, always while closing the open tabs, but the log couldn't say which tab or which
+  step. Each step of closing a tab is now recorded, and if the safety net has to step in, its log line names the exact
+  tab and step that got stuck (for example a Remote Desktop tab while disposing it), so the next occurrence shows what to fix.
+
 ## 3.34.0 (2026-12-17)
 
 - A new app icon: two offset chevrons, purple and lavender, on a dark rounded tile. It replaces the old icon, whose

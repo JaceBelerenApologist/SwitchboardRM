@@ -83,6 +83,9 @@ internal sealed class PseudoConsole : IDisposable
             var si = new STARTUPINFOEX();
             si.StartupInfo.cb = Marshal.SizeOf<STARTUPINFOEX>();
             si.lpAttributeList = attrs;
+            // null standard handles, flagged as set: otherwise a Switchboard whose own output is redirected (started from a
+            // script) hands those to the program, and its output bypasses the pseudo console (Microsoft's ConPTY guidance)
+            si.StartupInfo.dwFlags = 0x00000100;   // STARTF_USESTDHANDLES
             IntPtr envBlock = environment == null ? IntPtr.Zero : Marshal.StringToHGlobalUni(EnvironmentBlock(environment));
             try
             {

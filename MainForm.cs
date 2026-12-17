@@ -51,7 +51,7 @@ internal sealed class MainForm : Form
     // Messages that mean "your AWS session has expired or you are not signed in".
     private static readonly Regex LoginPattern = new(
         @"\bsso\b|expired|unable to locate credentials|security token|refresh token|nocredentials|" +
-        @"invalidclienttokenid|unrecognizedclient|has no credentials",
+        @"invalidclienttokenid|unrecognizedclient|has no credentials|mfa code",
         RegexOptions.IgnoreCase);
 
     private readonly AppSettings _settings = AppSettings.Load();
@@ -71,7 +71,8 @@ internal sealed class MainForm : Form
     private readonly ToolStripButton _btnList = new(Icons.List)
     { Checked = true, ToolTipText = "Show the server list (Ctrl+L). Pressed = shown." };
     private readonly ToolStripButton _btnSignIn = new("Sign in")
-    { ToolTipText = "Open the Microsoft sign-in page and get fresh AWS access for this profile (lasts about an hour)" };
+    { ToolTipText = "Sign in to AWS with this profile: Microsoft or SSO sign-in, or, for a profile with its own keys, " +
+                    "check who they belong to" };
     private readonly ToolStripButton _btnSignOut = new("Sign out")
     { ToolTipText = "Sign out of AWS now: removes this profile's temporary keys. Open tabs keep running.", Enabled = false };
     private readonly ToolStripButton _btnRefresh = new(Icons.Refresh)
@@ -176,6 +177,8 @@ internal sealed class MainForm : Form
     private readonly ToolStripMenuItem _miConnectAs = new("Connect &as ...");
     private readonly ToolStripMenuItem _miSignIn = new("Sign-in for this server ...")
     { ToolTipText = "Sign in to this server as a user of its own instead of the default (e.g. a local account on a server that isn't on the domain)" };
+    private readonly ToolStripMenuItem _miResetPassword = new("Reset a password ...")
+    { ToolTipText = "Set a new password for a local user on this Windows server, through Run Command (no key pair needed)" };
     private readonly ToolStripMenuItem _miWinPassword = new("Get Windows password ...")
     { ToolTipText = "Decrypt the Administrator password with the server's key pair (.pem), as the AWS console does" };
     private readonly ToolStripMenuItem _miSerial = new("Serial console")
@@ -308,6 +311,7 @@ internal sealed class MainForm : Form
         _miDark.Checked = _settings.EffectiveDark;
         _chkKeep.Checked = _settings.KeepSignedIn;
         WireEvents();
+        Aws.MfaCodePrompt = AskMfaCode;
 
         SelectProfile(_settings.Profile ?? ""); // empty on first run: the first profile found is used (LoadProfilesAsync)
         _chkWin.Checked = _settings.WindowsOnly;
@@ -504,12 +508,16 @@ internal sealed class MainForm : Form
             smManage.Enabled = Selected() is { IsEc2: true, IsSaved: false };
         };
 
+        var tools = new ToolStripMenuItem("&Tools");
+        tools.DropDownItems.Add(new ToolStripMenuItem("&SSH keys ...", null, (_, _) => SshKeysForm.ShowTool(this, _settings, SshKeyContext())));
+        tools.DropDownItems.Add(new ToolStripMenuItem("&Password generator ...", null, (_, _) => PasswordGeneratorForm.ShowTool(this, _settings)));
+
         var help = new ToolStripMenuItem("&Help");
         help.DropDownItems.Add(new ToolStripMenuItem("Check for &updates ...", null, async (_, _) => await CheckForUpdatesAsync(manual: true)));
         help.DropDownItems.Add(new ToolStripMenuItem("&About " + AppInfo.ShortName, null,
             async (_, _) => await OpenSettingsAsync(SettingsForm.Page.About)));
 
-        _menu.Items.AddRange(new ToolStripItem[] { file, view, server, aws, help });
+        _menu.Items.AddRange(new ToolStripItem[] { file, view, server, aws, tools, help });
         MainMenuStrip = _menu;
 
         // status bar
@@ -608,7 +616,7 @@ internal sealed class MainForm : Form
         _list.SelectedIndexChanged += (_, _) => UpdateActionStates();
         _listMenu.Items.AddRange(new ToolStripItem[]
         {
-            _miConnect, _miConnectSsh, _miConnectRdp, _miConnectVnc, _miConnectAs, _miSerial, _miSignIn, _miWinPassword,
+            _miConnect, _miConnectSsh, _miConnectRdp, _miConnectVnc, _miConnectAs, _miSerial, _miSignIn, _miWinPassword, _miResetPassword,
             new ToolStripSeparator(),
             _miStart, _miStop, _miReboot,
             new ToolStripSeparator(),
@@ -625,6 +633,7 @@ internal sealed class MainForm : Form
         _miConnectAs.Click += async (_, _) => { if (Selected() is { } target) await ConnectAsAsync(target); };
         _miSignIn.Click += (_, _) => { if (Selected() is { IsSaved: false } target) EditServerSignIn(target); };
         _miWinPassword.Click += (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) GetWindowsPassword(target); };
+        _miResetPassword.Click += (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) ResetServerPassword(target); };
         _miManage.Click += async (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) await ManageServerAsync(target); };
         _miInside.Click += async (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) await ManageServerAsync(target, ServerPage.Inside); };
         _miGraphs.Click += async (_, _) => { if (Selected() is { IsEc2: true, IsSaved: false } target) await ManageServerAsync(target, ServerPage.Graphs); };
@@ -651,6 +660,8 @@ internal sealed class MainForm : Form
             _miForward.Visible = Selected() is { IsSaved: false, Managed: true };   // through Session Manager
             _miSignIn.Visible = Selected() is { IsSaved: false };   // saved connections have their own user (Edit)
             _miWinPassword.Visible = Selected() is { IsEc2: true, IsSaved: false } w && IsWindows(w);   // key pair passwords: Windows only
+            _miResetPassword.Visible = _miWinPassword.Visible;
+            _miResetPassword.Enabled = Selected() is { Online: true };   // through Run Command: the agent must be connected
         };
         _list.ContextMenuStrip = _listMenu;
         // the dot before the name carries the state's colour, so the Status text stays quiet unless something needs
@@ -978,7 +989,7 @@ internal sealed class MainForm : Form
         _ = ProbeSavedAsync();
 
         report($"Checking AWS sign-in for \"{Profile}\" ...");
-        var (arn, authErr) = await IdentityAsync();
+        (string arn, string authErr) = await QuietIdentityAsync();
         SetAuth(arn, authErr);
         if (arn == null)
         {
@@ -1108,9 +1119,11 @@ internal sealed class MainForm : Form
         if (_forwards.Count > 0)
         {
             Log.Write($"Closing: stopping {_forwards.Count} port forward(s)");
+            Step("stopping port forwards");
             foreach (var f in _forwards.ToList()) StopForward(f);   // also asks AWS to end each one's session
         }
         Log.Write("Closing: sessions ended");
+        Step("ending AWS sessions and signing out");
 
         if (awsSessions == 0 && !signOut)
         {
@@ -1136,7 +1149,7 @@ internal sealed class MainForm : Form
             {
                 card.SetStatus("Signing out of AWS ...");
                 card.Refresh();
-                Log.Write("Closing: " + await Aws.SignOutAllAsync(_settings.SignedInProfiles.Append(Profile)));
+                Log.Write("Closing: " + await Aws.SignOutAllAsync(Aws.ProfilesToSignOut(_settings.SignedInProfiles, Profile, Aws.KindOf)));
                 _settings.SignedInProfiles.Clear();
                 _settings.Save();
             }
@@ -1159,6 +1172,13 @@ internal sealed class MainForm : Form
     }
 
     private static int _exitWatchdog;
+    // What the window's thread is doing right now while closing sessions and exiting: the watchdog logs it if exiting
+    // gets stuck, since a call that never returns can't log anything itself.
+    private static volatile string _closeStep;
+
+    private static void Step(string what) => _closeStep = what;
+    private static void Step(Session s, string what) =>
+        _closeStep = $"{s.Page?.Text?.Trim() ?? s.Inst?.Name} ({s.Kind}{(s.Popout != null ? ", popped out" : "")}): {what}";
 
     /// <summary>
     /// Safety net once exiting is under way (window hidden): if Switchboard is still running 30 seconds later, something
@@ -1172,7 +1192,7 @@ internal sealed class MainForm : Form
         new Thread(() =>
         {
             Thread.Sleep(TimeSpan.FromSeconds(30));
-            Log.Write("Closing: still not finished after 30 seconds (see the Closing lines above for the last step); ending Switchboard");
+            Log.Write($"Closing: still not finished after 30 seconds, stuck at: {_closeStep ?? "(no step recorded)"}; ending Switchboard");
             try { System.Diagnostics.Process.GetCurrentProcess().Kill(); } catch { Environment.Exit(1); }
         }) { IsBackground = true, Name = "exit-watchdog" }.Start();
     }
@@ -1181,6 +1201,15 @@ internal sealed class MainForm : Form
     private async Task SignOutNowAsync()
     {
         if (_busy || _renewing) return;
+        if (Aws.KindOf(Profile) == ProfileKind.Other)
+        {
+            // its keys aren't Switchboard's to remove: other tools on this PC use them too
+            MessageBox.Show(this, $"The profile {Profile} uses {Aws.DescribeSource(Profile)}, which Switchboard didn't create, so it " +
+                                  "doesn't remove them (other tools on this PC use them too). To stop using them, sign out with " +
+                                  "the tool that wrote them, or remove the profile in AWS > Profiles.",
+                AppInfo.ShortName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         try
         {
             string what = await Aws.SignOutAsync(Profile);
@@ -1308,6 +1337,13 @@ internal sealed class MainForm : Form
         return Task.Run(() => Aws.IdentityAsync(profile, region));
     }
 
+    /// <summary>The sign-in check for background work: never asks for an MFA code (see Aws.Quietly).</summary>
+    private Task<(string Arn, string Error)> QuietIdentityAsync()
+    {
+        string profile = Profile, region = _settings.ScanRegions.FirstOrDefault() ?? "ca-central-1";
+        return Task.Run(async () => { using (Aws.Quietly()) return await Aws.IdentityAsync(profile, region); });
+    }
+
     private async Task RefreshAsync()
     {
         if (_busy) return;
@@ -1351,7 +1387,7 @@ internal sealed class MainForm : Form
         {
             string profile = Profile;
             var regions = _settings.ScanRegions.ToList();
-            var (items, errors) = await Task.Run(() => InventoryService.LoadAsync(profile, regions));
+            var (items, errors) = await Task.Run(() => { using (Aws.Quietly()) return InventoryService.LoadAsync(profile, regions); });
             _lastInventoryLoad = DateTime.Now;   // failed or not: try again after the next interval, not every minute
             if (errors.Count > 0)
             {
@@ -1425,12 +1461,19 @@ internal sealed class MainForm : Form
         if (!known.Contains(profile, StringComparer.OrdinalIgnoreCase))
         {
             SetBusy(false, null);
-            if (Ask($"'{profile}' isn't set up for Microsoft sign-in yet. Set it up now?") && ProfileSetup.Edit(this, profile))
+            if (Ask($"The profile '{profile}' isn't set up on this PC yet. Set it up now?") && ProfileSetup.Edit(this, profile))
                 await SignInAsync();   // set up: sign in straight away
             return;
         }
+        var kind = Aws.KindOf(profile);
+        if (kind == ProfileKind.Other)
+        {
+            SetBusy(false, null);
+            await CheckOwnKeysAsync(profile);
+            return;
+        }
 
-        SetBusy(true, Aws.IsSsoProfile(profile)
+        SetBusy(true, kind == ProfileKind.Sso
             ? "Signing in: finish the SSO sign-in in your browser ..."
             : "Signing in: finish the Microsoft sign-in in the sign-in window ...");
         _cts = new CancellationTokenSource();
@@ -1467,7 +1510,7 @@ internal sealed class MainForm : Form
         }
 
         if (!cancelled) SetAuth(arn);
-        if (arn != null) _renewFailedAt = null; // a fresh manual sign-in: allow automatic renewal again
+        if (arn != null) { _renewFailedAt = null; RecordSignedIn(profile); } // a fresh manual sign-in: allow automatic renewal again
         if (cancelled)
         {
             SetStatus("Sign-in cancelled");
@@ -1481,6 +1524,44 @@ internal sealed class MainForm : Form
         }
         await RefreshAsync();
         _status.Text = $"Signed in as {arn}  |  {_status.Text}";
+    }
+
+    /// <summary>
+    /// Sign in for a profile with its own keys (access keys, a role, credential_process, or keys another tool wrote):
+    /// nothing to sign in to, so check who the keys belong to (asking for an MFA code if its role needs one) and say
+    /// plainly what to do when they don't work.
+    /// </summary>
+    private async Task CheckOwnKeysAsync(string profile)
+    {
+        Aws.ForgetMfa(profile);   // a fresh start: ask for the MFA code again even if it was just cancelled
+        _signedOutByUser = false;
+        SetBusy(true, $"Checking the keys of profile {profile} ...");
+        (string Arn, string Error) id;
+        try { id = await IdentityAsync(); }
+        finally { SetBusy(false, null); }
+        SetAuth(id.Arn, id.Error);
+        if (id.Arn != null)
+        {
+            await RefreshAsync();
+            _status.Text = $"Using {Aws.DescribeSource(profile)}: {id.Arn}  |  {_status.Text}";
+            return;
+        }
+        SetStatus("The profile's keys didn't work");
+        if (id.Error.Contains(Aws.MfaNeeded)) return;   // the MFA prompt was cancelled: nothing more to say
+        string advice = Aws.SourceOf(profile) switch
+        {
+            Aws.KeySource.AccessKeys => "Check that the keys are typed correctly and still active (IAM > Users > Security " +
+                                        "credentials in the AWS console). Change them with AWS > Profiles > Edit profile.",
+            Aws.KeySource.TemporaryKeys => "They've probably run out. Sign in again with the tool that wrote them (for example " +
+                                           "saml2aws or your company's sign-in script), then click Sign in here.",
+            Aws.KeySource.Role => "Check that the profile it starts from (source_profile) works on its own and that the " +
+                                  "role allows it to assume it.",
+            Aws.KeySource.Process => "Check that the program in its credential_process line runs on its own in a terminal.",
+            _ => "It has no keys yet. Add access keys with AWS > Profiles > Edit profile, or sign in with the tool you normally " +
+                 "use for AWS (it writes the keys for this profile).",
+        };
+        MessageBox.Show(this, $"Switchboard couldn't use the profile {profile} ({Aws.DescribeSource(profile)}).\n\n{advice}\n\n" +
+                              $"AWS said: {Aws.FriendlyText(id.Error)}", "Sign in", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     // ---------------------------------------------------------------- connecting
@@ -1640,6 +1721,27 @@ internal sealed class MainForm : Form
         using var f = new WindowsPasswordForm(Profile, inst.Region, inst.Id, inst.Name, _settings);
         f.ShowDialog(this);
         if (f.SignInChanged) SetStatus($"{inst.Name} now signs in as .\\Administrator. Tabs already open keep their sign-in until they reconnect.");
+    }
+
+    /// <summary>What Tools > SSH keys needs: the listed servers, saved connections, regions and default users.</summary>
+    private SshKeyContext SshKeyContext() => new()
+    {
+        Profile = Profile,
+        Servers = _aws.ToList(),
+        Saved = _saved,
+        SavedChanged = () => { ConnectionStore.Save(_saved); ComposeList(); RebuildList(); },
+        Regions = _settings.ScanRegions.Concat(_aws.Select(a => a.Region)).Where(r => !string.IsNullOrWhiteSpace(r)).Distinct().ToList(),
+        DefaultUser = i => SshUser(i),
+    };
+
+    /// <summary>Right-click > Reset a password: a new local password through Run Command (see ResetServerPasswordForm).</summary>
+    private void ResetServerPassword(Instance inst)
+    {
+        using var f = new ResetServerPasswordForm(Profile, inst.Region, inst.Id, inst.Name, _settings);
+        if (f.ShowDialog(this) != DialogResult.OK) return;
+        SetStatus(f.SignInChanged
+            ? $"Password changed on {inst.Name}, and saved as its sign-in. Tabs already open keep their sign-in until they reconnect."
+            : $"Password changed on {inst.Name}.");
     }
 
     private async Task ConnectAsAsync(Instance inst)
@@ -2557,15 +2659,11 @@ internal sealed class MainForm : Form
     }
 
     /// <summary>A remote tab's badge: AWS (through Session Manager), or the protocol of a saved connection.</summary>
-    private static string BadgeFor(Instance inst, Protocol protocol) =>
-        !inst.IsSaved ? "AWS" : protocol == Protocol.Ssh ? "SSH" : protocol == Protocol.Vnc ? "VNC" : "RDP";
+    /// <summary>The tab badge: AWS (Remote Desktop), AWS-SSH / AWS-VNC (split pills) for AWS servers; the protocol for saved ones.</summary>
+    private static string BadgeFor(Instance inst, Protocol protocol) => BadgeFor(!inst.IsSaved,
+        protocol == Protocol.Ssh ? "SSH" : protocol == Protocol.Vnc ? "VNC" : "RDP");
 
-    /// <summary>
-    /// " · SSH" / " · VNC" after the name, for AWS tabs only: their badge says AWS whatever the protocol, while a saved
-    /// connection's badge already shows SSH or VNC. (Remote Desktop has no suffix either way.)
-    /// </summary>
-    private static string ProtocolSuffix(Instance inst, Protocol protocol) =>
-        inst.IsSaved ? "" : protocol switch { Protocol.Ssh => " · SSH", Protocol.Vnc => " · VNC", _ => "" };
+    private static string BadgeFor(bool aws, string protocol) => aws ? ThemedTabControl.AwsBadge(protocol) : protocol;
 
     /// <summary>A remote tab's text: room for its badge (drawn by the tab strip), then the title.</summary>
     private string Badged(Instance inst, Protocol protocol, string title) => _tabs.BadgeRoom(BadgeFor(inst, protocol)) + title;
@@ -2590,7 +2688,7 @@ internal sealed class MainForm : Form
             }
         }
         if (Abandoned(into)) { tunnel?.Dispose(); return; }
-        var page = new TabPage(Badged(inst, Protocol.Vnc, inst.Name + ProtocolSuffix(inst, Protocol.Vnc)))
+        var page = new TabPage(Badged(inst, Protocol.Vnc, inst.Name))
             { BackColor = Theme.Current.Back, Tag = ThemedTabControl.BadgeTag(BadgeFor(inst, Protocol.Vnc)) };
         var host = new VncHost { Dock = DockStyle.Fill };
         page.Controls.Add(host);
@@ -2957,9 +3055,8 @@ internal sealed class MainForm : Form
     /// <summary>A remote tab that waits for a click: Reconnect opens it (as a new tab); × closes it.</summary>
     private TabPage AddPlaceholder(TabState tab)
     {
-        // the protocol after the name only for AWS tabs, whose badge says AWS (a saved connection's badge shows it)
-        string title = tab.Name + (tab.IsAws ? (tab.Kind == "ssh" ? " · SSH" : tab.Kind == "vnc" ? " · VNC" : "") : "") + (tab.AsUser != null ? $" ({tab.AsUser})" : "");
-        string badge = tab.IsAws ? "AWS" : tab.Kind == "ssh" ? "SSH" : tab.Kind == "vnc" ? "VNC" : "RDP";
+        string title = tab.Name + (tab.AsUser != null ? $" ({tab.AsUser})" : "");
+        string badge = BadgeFor(tab.IsAws, tab.Kind == "ssh" ? "SSH" : tab.Kind == "vnc" ? "VNC" : "RDP");
         var page = new TabPage(_tabs.BadgeRoom(badge) + title) { BackColor = Theme.Current.Back, Tag = ThemedTabControl.BadgeTag(badge) };
         var label = new Label
         {
@@ -3194,6 +3291,7 @@ internal sealed class MainForm : Form
         foreach (var s in _sessions.Where(x => x.Inst.Id == inst.Id).ToList()) CloseSession(s);
         foreach (var fw in _forwards.Where(x => x.Server.Id == inst.Id).ToList()) StopForward(fw);
         ServerSignIn.Clear(_settings, inst.Id);   // its own sign-in and saved password go with it
+        if (_settings.ServerKeys.Remove(inst.Id)) _settings.Save();
         SetStatus($"{inst.Name} is being terminated.");
     }
 
@@ -3224,13 +3322,30 @@ internal sealed class MainForm : Form
             clone, from?.Name);
         if (f.ShowDialog(this) != DialogResult.OK || f.LaunchedId.Length == 0) return;
 
-        SetStatus($"Launched {f.LaunchedName} ({f.LaunchedId}) in {f.LaunchedRegion}. It's in the list now; Connect works once " +
-                  "Session Manager reports it online, usually within a few minutes.");
+        bool several = f.LaunchedServers.Count > 1;
+        if (several)
+            SetStatus($"Launched {f.LaunchedName} in {f.LaunchedRegion}. They're in the list now; Connect works once " +
+                      "Session Manager reports each online, usually within a few minutes.");
+        else
+            SetStatus($"Launched {f.LaunchedName} ({f.LaunchedId}) in {f.LaunchedRegion}. It's in the list now; Connect works once " +
+                      "Session Manager reports it online, usually within a few minutes.");
         if (f.LaunchWarning.Length > 0)
-            MessageBox.Show(this, $"{f.LaunchedName} was launched, but {f.LaunchWarning}. You can change that in the AWS console " +
-                                  "(the network interface's Actions > Change source/dest. check).", "New server",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(this, $"{f.LaunchedName} {(several ? "were" : "was")} launched, but {f.LaunchWarning}. You can change that " +
+                                  "in the AWS console.", "New server", MessageBoxButtons.OK, MessageBoxIcon.Information);
         await RefreshAsync();
+        SelectServers(f.LaunchedServers.Select(x => x.Id).ToHashSet());
+    }
+
+    /// <summary>Select these servers in the list (the first one focused and scrolled into view), e.g. after a launch.</summary>
+    private void SelectServers(HashSet<string> ids)
+    {
+        if (ids.Count == 0) return;
+        var items = _list.Items.Cast<ListViewItem>().Where(it => it.Tag is Instance i && ids.Contains(i.Id)).ToList();
+        if (items.Count == 0) return;   // filtered out of view (Hide offline, search ...)
+        _list.SelectedItems.Clear();
+        foreach (var it in items) it.Selected = true;
+        _list.FocusedItem = items[0];
+        items[0].EnsureVisible();
     }
 
     // ---------------------------------------------------------------- updates
@@ -3499,7 +3614,7 @@ internal sealed class MainForm : Form
         }
         if (Abandoned(into)) return;
 
-        var page = new TabPage(Badged(inst, Protocol.Ssh, inst.Name + ProtocolSuffix(inst, Protocol.Ssh) + (asUser == null ? "" : $" ({asUser})")))
+        var page = new TabPage(Badged(inst, Protocol.Ssh, inst.Name + (asUser == null ? "" : $" ({asUser})")))
             { BackColor = Theme.Current.Back, Tag = ThemedTabControl.BadgeTag(BadgeFor(inst, Protocol.Ssh)) };
         var term = new TerminalHost { Dock = DockStyle.Fill };
         term.AppShortcut += key => OnAppShortcut(key, _sessions.FirstOrDefault(x => x.Term == term));
@@ -3525,7 +3640,7 @@ internal sealed class MainForm : Form
         }
         term.SessionEnded += _ =>
         {
-            page.Text = Badged(inst, Protocol.Ssh, inst.Name + ProtocolSuffix(inst, Protocol.Ssh) + " (ended)");
+            page.Text = Badged(inst, Protocol.Ssh, inst.Name + " (ended)");
             session.Tunnel?.Dispose();   // nothing is using it any more
             session.Tunnel = null;
         };
@@ -3574,7 +3689,7 @@ internal sealed class MainForm : Form
         if (reconnect)
         {
             term.Reset();
-            s.Page.Text = Badged(inst, Protocol.Ssh, inst.Name + ProtocolSuffix(inst, Protocol.Ssh) + (s.AsUser == null ? "" : $" ({s.AsUser})"));
+            s.Page.Text = Badged(inst, Protocol.Ssh, inst.Name + (s.AsUser == null ? "" : $" ({s.AsUser})"));
         }
 
         if (!inst.IsSaved)
@@ -3614,7 +3729,13 @@ internal sealed class MainForm : Form
             if (term.IsDisposed) { s.Tunnel?.Dispose(); return; } // tab closed while the tunnel was opening
         }
 
-        string cmd = SshCommand(inst, s.Tunnel, s.AsUser);
+        string oneOffKey = null;
+        if (KeyChoice(inst) == SshKeys.InstanceConnect)
+        {
+            oneOffKey = await InstanceConnectKeyAsync(inst, SshUser(inst, s.AsUser), term);
+            if (oneOffKey == null || term.IsDisposed) return;
+        }
+        string cmd = SshCommand(inst, s.Tunnel, s.AsUser, oneOffKey);
         Log.Write("SSH: " + cmd);
         term.Notice(cmd.Replace(Tools.Ssh, "ssh").Replace("\"ssh\"", "ssh"));
         term.Run(cmd);
@@ -3624,39 +3745,108 @@ internal sealed class MainForm : Form
 
     /// <summary>The ssh.exe command line for a server: through the tunnel on localhost, or straight to a saved host.</summary>
     /// <param name="asUser">Connect as: this tab's own login (null = the usual user).</param>
-    private string SshCommand(Instance inst, Tunnel tunnel, string asUser = null)
+    /// <param name="oneOffKey">The EC2 Instance Connect key file for this connection, if it uses one.</param>
+    private string SshCommand(Instance inst, Tunnel tunnel, string asUser = null, string oneOffKey = null)
     {
         var args = new List<string>();
-        string user, host;
+        string user = SshUser(inst, asUser), host;
         int port;
-        if (asUser != null)
+        if (inst.IsSaved)
         {
-            // Connect as: this tab's own login, to the same server
-            user = asUser;
-            host = inst.IsSaved ? inst.Saved.Host : "127.0.0.1";
-            port = inst.IsSaved ? inst.Saved.Port : tunnel.Port;
-            if (!inst.IsSaved) { args.Add("-o"); args.Add("HostKeyAlias=" + inst.Id); }
-        }
-        else if (inst.IsSaved)
-        {
-            user = inst.Saved.User.Trim();
             host = inst.Saved.Host;
             port = inst.Saved.Port;
         }
         else
         {
-            user = ServerSignIn.User(_settings, inst.Id)
-                   ?? (string.IsNullOrWhiteSpace(_settings.SshUser) ? GuessSshUser(inst) : _settings.SshUser.Trim());
-            host = "127.0.0.1";
+            host = inst.Id;
             port = tunnel.Port;
-            // remember the server's host key by instance ID, not by the tunnel's random local port
-            args.Add("-o"); args.Add("HostKeyAlias=" + inst.Id);
+            ThroughTunnel(args, inst);
         }
         args.Add("-p"); args.Add(port.ToString());
         args.Add("-o"); args.Add("ServerAliveInterval=30");
-        if (!string.IsNullOrWhiteSpace(_settings.SshKeyFile)) { args.Add("-i"); args.Add(_settings.SshKeyFile.Trim()); }
+        string key = oneOffKey ?? KeyChoice(inst);
+        if (key == SshKeys.UsualKeys || key == SshKeys.InstanceConnect) { }   // ssh's own defaults (Instance Connect without its key file: can't happen)
+        else if (key.Length > 0)
+        {
+            // this connection's own key, and only that one: other keys would use up the server's allowed attempts
+            args.Add("-i"); args.Add(key);
+            args.Add("-o"); args.Add("IdentitiesOnly=yes");
+        }
+        else if (!string.IsNullOrWhiteSpace(_settings.SshKeyFile)) { args.Add("-i"); args.Add(_settings.SshKeyFile.Trim()); }
         args.Add(user.Length > 0 ? $"{user}@{host}" : host);
         return Quote(Tools.Ssh) + " " + string.Join(" ", args.Select(Quote));
+    }
+
+    /// <summary>The login name SSH uses for a server: Connect as, the connection's or server's own, Settings, or a guess from the OS.</summary>
+    private string SshUser(Instance inst, string asUser = null) =>
+        asUser ?? (inst.IsSaved ? inst.Saved.User.Trim()
+            : ServerSignIn.User(_settings, inst.Id)
+              ?? (string.IsNullOrWhiteSpace(_settings.SshUser) ? GuessSshUser(inst) : _settings.SshUser.Trim()));
+
+    /// <summary>
+    /// Which key a server's SSH uses: a key file, SshKeys.InstanceConnect, SshKeys.UsualKeys, or "" = Settings' key file
+    /// (or ssh's defaults). Saved connections have their own; an AWS server's own choice comes before Settings'
+    /// Instance Connect option, which applies to EC2 servers only (AWS can't send keys to other managed machines).
+    /// </summary>
+    private string KeyChoice(Instance inst)
+    {
+        if (inst.IsSaved) return (inst.Saved.KeyFile ?? "").Trim();
+        if (_settings.ServerKeys.TryGetValue(inst.Id, out var own) && !string.IsNullOrWhiteSpace(own))
+            return own == SshKeys.InstanceConnect && !inst.IsEc2 ? "" : own.Trim();
+        return _settings.SshInstanceConnect && inst.IsEc2 ? SshKeys.InstanceConnect : "";
+    }
+
+    /// <summary>
+    /// EC2 Instance Connect: a new key pair for this connection only, its public key sent to AWS for this server and
+    /// user (AWS puts it on the server for 60 seconds), the private key in a file only this user can read, deleted
+    /// after 30 s. Returns the file, or null after showing why in the terminal.
+    /// </summary>
+    private async Task<string> InstanceConnectKeyAsync(Instance inst, string user, TerminalHost term)
+    {
+        if (string.IsNullOrEmpty(user))
+        {
+            term.Fail("EC2 Instance Connect needs the user to sign in as: set one in Settings > Terminal & SSH, or the server's sign-in.");
+            return null;
+        }
+        term.Notice($"Sending a one-off key for {user} through EC2 Instance Connect ...");
+        var (privatePem, publicKey) = SerialConsole.NewKey();
+        try { await SshKeys.SendInstanceConnectKeyAsync(Profile, inst, user, publicKey); }
+        catch (Exception ex)
+        {
+            string why = Aws.Friendly(ex);
+            Log.Write($"EC2 Instance Connect for {inst.Id} ({user}) failed: {Aws.Describe(ex)}");
+            term.Fail("EC2 Instance Connect didn't accept the key: " + why +
+                      (why.Contains("permission", StringComparison.OrdinalIgnoreCase) ? "" :
+                       " The server needs the ec2-instance-connect package (Amazon Linux and Ubuntu images have it)."));
+            return null;
+        }
+        string keyFile;
+        try { keyFile = SerialConsole.WriteKeyFile(privatePem); }
+        catch (Exception ex)
+        {
+            Log.Write("EC2 Instance Connect: couldn't write the key file: " + ex);
+            term.Fail("Couldn't write the one-off key file: " + ex.Message);
+            return null;
+        }
+        // ssh reads it within seconds, and AWS forgets the key after 60: the file goes as soon as it can
+        _ = Task.Delay(TimeSpan.FromSeconds(30)).ContinueWith(_ => SerialConsole.DeleteKeyFile(keyFile));
+        term.SessionEnded += _ => SerialConsole.DeleteKeyFile(keyFile);
+        return keyFile;
+    }
+
+    /// <summary>
+    /// ssh options for an AWS server reached through its tunnel. ssh is given the instance ID as the host name, so
+    /// `Host i-0abc...` entries in ~/.ssh/config apply (keys, user, options), while HostName sends it to the tunnel on
+    /// this PC. Options on the command line win over the config file, so a ProxyCommand / ProxyJump set up there for
+    /// `Host i-*` (often `aws ssm start-session ...`) is switched off: the tunnel is already open.
+    /// </summary>
+    private static void ThroughTunnel(List<string> args, Instance inst)
+    {
+        args.Add("-o"); args.Add("HostName=127.0.0.1");
+        args.Add("-o"); args.Add("ProxyCommand=none");
+        args.Add("-o"); args.Add("ProxyJump=none");
+        // remember the server's host key by instance ID, not by the tunnel's random local port
+        args.Add("-o"); args.Add("HostKeyAlias=" + inst.Id);
     }
 
     // ---------------------------------------------------------------- EC2 Serial Console
@@ -4061,23 +4251,35 @@ internal sealed class MainForm : Form
     private void CloseSession(Session s)
     {
         _sessions.Remove(s);
-        try { s.Rdp?.SafeDisconnect(); } catch { }
-        try { s.Term?.Dispose(); } catch { }  // ends ssh
-        try { s.Web?.Dispose(); } catch { }
-        try { s.Vnc?.Dispose(); } catch { }
+        // each step is recorded first (Step), so a call that never returns shows up in the exit watchdog's log line
+        if (s.Rdp != null)
+        {
+            int state = -1;
+            try { state = s.Rdp.ConnectionState(); } catch { }
+            Step(s, $"disconnecting Remote Desktop (state {state})");
+            try { s.Rdp.SafeDisconnect(); } catch { }
+        }
+        if (s.Term != null) { Step(s, "closing the terminal"); try { s.Term.Dispose(); } catch { } }  // ends ssh
+        if (s.Web != null) { Step(s, "closing the web view"); try { s.Web.Dispose(); } catch { } }
+        if (s.Vnc != null) { Step(s, "closing VNC"); try { s.Vnc.Dispose(); } catch { } }
         if (s.Inst?.Saved != null) _adHocPasswords.Remove(s.Inst.Saved.Id);
+        Step(s, "removing the tab");
         try { (s.Docked ? _dockTabs : _tabs).RemoveTab(s.Page); } catch { }
         if (s.Popout != null)
         {
+            Step(s, "closing its window");
             var window = s.Popout;
             s.Popout = null;
             window.ClosingQuietly = true;
             try { window.Close(); window.Dispose(); } catch { }
         }
+        Step(s, s.Rdp != null ? "disposing the tab (and the Remote Desktop control)" : "disposing the tab");
         try { s.Page.Dispose(); } catch { }
-        s.Tunnel?.Dispose(); // saved connections have no tunnel
+        if (s.Tunnel != null) { Step(s, "ending the tunnel"); s.Tunnel.Dispose(); } // saved connections have no tunnel
+        Step(s, "updating the tab strips");
         UpdateMainTabsVisibility();
         if (_dockTabs.TabCount == 0) ShowDock(false); else UpdateDockTitle();
+        Step(s, "closed");
     }
 
     private void OnTabMouseUp(object sender, MouseEventArgs e)
@@ -4234,7 +4436,7 @@ internal sealed class MainForm : Form
         try
         {
             if (_authArn == null) ShowAuth("Status: Checking ...", null);
-            var (arn, err) = await IdentityAsync();
+            var (arn, err) = await QuietIdentityAsync();
             SetAuth(arn, err);
         }
         finally { _authChecking = false; }
@@ -4289,6 +4491,7 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        SecureClipboard.ClearNow();   // a copied password doesn't outlive Switchboard on the clipboard
         foreach (var w in _serverWindows.ToList()) { try { w.CloseQuietly(); } catch { } }
         foreach (var s in _sessions.Where(x => x.Popout != null).ToList())
         {
@@ -4307,6 +4510,7 @@ internal sealed class MainForm : Form
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         Log.Write("Closing: window closed");
+        Step("after the window closed");
         base.OnFormClosed(e);
     }
 
@@ -4474,7 +4678,9 @@ internal sealed class MainForm : Form
     {
         if (!_settings.KeepSignedIn || _renewing || _busy || _signedOutByUser || _paused) return false;
         if (_renewFailedAt is { } failed && DateTime.Now - failed < RenewRetryAfter) return false;
-        if (Aws.IsSsoProfile(Profile)) return false; // SSO keys refresh themselves while the SSO session lasts
+        // only Switchboard's own Microsoft sign-in renews in the background: SSO keys refresh themselves while the SSO
+        // session lasts, and profiles with their own keys have nothing to renew
+        if (Aws.KindOf(Profile) != ProfileKind.Microsoft) return false;
 
         bool expiringSoon = _authArn != null && _authExpiry is { } exp && exp - DateTimeOffset.Now <= RenewAhead;
         bool signedOut = _authArn == null && _authError == null;
@@ -4512,7 +4718,7 @@ internal sealed class MainForm : Form
         }
 
         SetStatus($"Signing in to AWS before {forWhat} ...");
-        if (_settings.KeepSignedIn && !Aws.IsSsoProfile(Profile))
+        if (_settings.KeepSignedIn && Aws.KindOf(Profile) == ProfileKind.Microsoft)
         {
             _renewFailedAt = null; // the user asked for this, so try now even if a background attempt failed recently
             await RenewAsync();
@@ -4571,6 +4777,7 @@ internal sealed class MainForm : Form
         if (r.Code == 0 && arn != null)
         {
             _renewFailedAt = null;
+            RecordSignedIn(profile);
             SetStatus($"AWS sign-in renewed automatically at {DateTime.Now:t}");
         }
         else
@@ -4581,18 +4788,42 @@ internal sealed class MainForm : Form
         }
     }
 
+    /// <summary>
+    /// A sign-in Switchboard did itself (its Microsoft sign-in, or its own "aws sso login") succeeded: remember the
+    /// profile, so closing (or the clean-up after a crash) signs it out. Profiles that were merely found signed in, with
+    /// keys another tool wrote, are never recorded: signing them out would sign the user's other tools out too.
+    /// Saved at once, so a crash still leaves the record.
+    /// </summary>
+    private void RecordSignedIn(string profile)
+    {
+        if (string.IsNullOrWhiteSpace(profile) || _settings.SignedInProfiles.Contains(profile)) return;
+        _settings.SignedInProfiles.Add(profile);
+        _settings.Save();
+    }
+
+    /// <summary>
+    /// Ask for an MFA code (Aws.MfaCodePrompt): on the window's thread, whichever thread needs the credentials.
+    /// Null if cancelled.
+    /// </summary>
+    private string AskMfaCode(string profile, string serial)
+    {
+        string Ask()
+        {
+            using var f = new MfaCodeForm(profile, serial);
+            var owner = Visible && WindowState != FormWindowState.Minimized ? this : null;
+            return f.ShowDialog(owner) == DialogResult.OK ? f.Code : null;
+        }
+        if (IsDisposed || Disposing) return null;
+        try { return InvokeRequired ? (string)Invoke(new Func<string>(Ask)) : Ask(); }
+        catch (Exception ex) { Log.Write("MFA prompt failed: " + ex.Message); return null; }
+    }
+
     /// <summary>Record the result of a sign-in check. arn null + an error that isn't about sign-in = couldn't reach AWS.</summary>
     private void SetAuth(string arn, string error = null)
     {
         _lastAuthCheck = DateTime.Now;
         _authArn = string.IsNullOrEmpty(arn) ? null : arn;
         if (_authArn != null) _signedOutByUser = false; // signed in again (Sign in, or connecting)
-        if (_authArn != null && !_settings.SignedInProfiles.Contains(Profile))
-        {
-            // saved at once: if Switchboard crashes, the next start's clean-up signs this profile out too
-            _settings.SignedInProfiles.Add(Profile);
-            _settings.Save();
-        }
         _authError = _authArn == null && !string.IsNullOrEmpty(error) && !LoginPattern.IsMatch(error) ? error : null;
         _authExpiry = _authArn != null ? Aws.CredentialExpiry(Profile) : null;
         UpdateAuthDisplay();
@@ -5310,6 +5541,9 @@ internal sealed class MainForm : Form
         if (!string.IsNullOrEmpty(i.PublicIp)) tip.Rows.Add(("Public IP", i.PublicIp, null));
         if (!string.IsNullOrEmpty(i.Region)) tip.Rows.Add(("Region", i.Region, null));
         tip.Rows.Add(("Signs in as", ServerSignIn.Describe(_settings, i.Id, IsWindows(i), DefaultSignInUser(i)), null));
+        if (!IsWindows(i) && KeyChoice(i) is { Length: > 0 } key)
+            tip.Rows.Add(("SSH key", key == SshKeys.InstanceConnect ? "one-off (EC2 Instance Connect)"
+                                    : key == SshKeys.UsualKeys ? "your ~/.ssh keys and the agent" : Path.GetFileName(key), null));
         tip.Rows.Add(("EC2 state", i.State.Length > 0 ? i.State : "n/a", StatusColor(i.State)));
         tip.Rows.Add(("Systems Manager", i.Managed ? i.Ping : "not managed", StatusColor(i.Managed ? i.Ping : "not managed")));
         foreach (var pair in i.Tags.Split("; ", StringSplitOptions.RemoveEmptyEntries))

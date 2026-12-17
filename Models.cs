@@ -196,6 +196,7 @@ internal sealed class AppSettings
     /// clean-up after a crash, signs all of them out, not only the last one. Cleared once they're signed out.
     /// </summary>
     public List<string> SignedInProfiles { get; set; } = new();
+    public PasswordOptions PasswordOptions { get; set; } = new();
     /// <summary>The list tab last shown: false = AWS servers, true = saved RDP connections.</summary>
     public bool SavedView { get; set; }
     /// <summary>Columns for the saved-connections tab (the AWS tab uses Columns).</summary>
@@ -206,6 +207,13 @@ internal sealed class AppSettings
     public string SshUser { get; set; } = "";
     /// <summary>Optional private key file for SSH. Empty = ssh's defaults (~/.ssh keys and the SSH agent).</summary>
     public string SshKeyFile { get; set; } = "";
+    /// <summary>AWS (EC2) servers' SSH tabs use a one-off key sent through EC2 Instance Connect (3.35.0), unless the server has its own key.</summary>
+    public bool SshInstanceConnect { get; set; }
+    /// <summary>
+    /// Per-server SSH key (3.35.0): instance ID -> a key file, SshKeys.InstanceConnect or SshKeys.UsualKeys.
+    /// No entry = as Settings > Terminal &amp; SSH says.
+    /// </summary>
+    public Dictionary<string, string> ServerKeys { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool HideOffline { get; set; }
     /// <summary>Server list columns shown, in order (Name is always first). Empty = the default set.</summary>
     public List<string> Columns { get; set; } = new();

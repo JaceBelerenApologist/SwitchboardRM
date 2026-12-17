@@ -560,13 +560,20 @@ internal static class ServerLaunch
     }
 
     /// <summary>
-    /// Launch the server. Returns its instance ID, and a warning if something after the launch itself didn't apply
-    /// (turning off source/destination checks is a separate call after launching).
+    /// Launch servers named <paramref name="names"/> (one, or several identical ones) in one subnet, with a single
+    /// RunInstances request, so either all of them start or none do. The primary interface goes in
+    /// <paramref name="subnetId"/> (the spec's own subnet when empty). One server gets its Name tag at launch, as before;
+    /// several are launched without it and each instance and its disks are named afterwards. Returns the servers in
+    /// the order of the names, and a warning if something after the launch itself didn't apply (names, source/destination
+    /// check, which is a separate call after launching).
     /// </summary>
-    public static async Task<(string Id, string Warning)> LaunchAsync(string profile, LaunchSpec spec, CancellationToken ct)
+    public static async Task<(List<(string Id, string Name)> Servers, string Warning)> LaunchAsync(
+        string profile, LaunchSpec spec, IReadOnlyList<string> names, string subnetId, CancellationToken ct)
     {
         using var ec2 = Ec2(profile, spec.Region);
-        var tags = new List<Tag> { new("Name", spec.Name) };
+        bool several = names.Count > 1;
+        var tags = new List<Tag>();
+        if (!several) tags.Add(new Tag("Name", names[0]));
         tags.AddRange(spec.Tags.Where(t => t.Key != "Name").Select(t => new Tag(t.Key, t.Value)));
 
         var interfaces = new List<InstanceNetworkInterfaceSpecification>();
@@ -575,12 +582,14 @@ internal static class ServerLaunch
             var it = spec.Interfaces[n];
             var eni = new InstanceNetworkInterfaceSpecification
             {
-                DeviceIndex = n, SubnetId = it.SubnetId, Groups = it.SecurityGroupIds, DeleteOnTermination = true,
+                DeviceIndex = n, SubnetId = n == 0 && subnetId.Length > 0 ? subnetId : it.SubnetId,
+                Groups = it.SecurityGroupIds, DeleteOnTermination = true,
             };
             if (it.Description.Length > 0) eni.Description = it.Description;
             // a public address can only be asked for when the server has a single network interface
             if (spec.Interfaces.Count == 1) eni.AssociatePublicIpAddress = it.PublicIp;
-            if (it.PrivateIp.Length > 0 && it.SecondaryIps.Count > 0)
+            // specific addresses only for a single server (the wizard doesn't offer them for several)
+            if (!several && it.PrivateIp.Length > 0 && it.SecondaryIps.Count > 0)
             {
                 var addresses = new List<PrivateIpAddressSpecification> { new() { PrivateIpAddress = it.PrivateIp, Primary = true } };
                 addresses.AddRange(it.SecondaryIps.Select(ip => new PrivateIpAddressSpecification { PrivateIpAddress = ip, Primary = false }));
@@ -588,7 +597,7 @@ internal static class ServerLaunch
             }
             else
             {
-                if (it.PrivateIp.Length > 0) eni.PrivateIpAddress = it.PrivateIp;
+                if (!several && it.PrivateIp.Length > 0) eni.PrivateIpAddress = it.PrivateIp;
                 if (it.SecondaryCount > 0) eni.SecondaryPrivateIpAddressCount = it.SecondaryCount;
             }
             if (it.Ipv6Count > 0) eni.Ipv6AddressCount = it.Ipv6Count;
@@ -608,14 +617,9 @@ internal static class ServerLaunch
         {
             ImageId = spec.ImageId,
             InstanceType = Amazon.EC2.InstanceType.FindValue(spec.InstanceType),
-            MinCount = 1,
-            MaxCount = 1,
+            MinCount = names.Count,
+            MaxCount = names.Count,
             NetworkInterfaces = interfaces,
-            TagSpecifications = new List<TagSpecification>
-            {
-                new() { ResourceType = Amazon.EC2.ResourceType.Instance, Tags = tags },
-                new() { ResourceType = Amazon.EC2.ResourceType.Volume, Tags = tags },
-            },
             MetadataOptions = new InstanceMetadataOptionsRequest
             {
                 HttpTokens = spec.RequireTokens ? Amazon.EC2.HttpTokensState.Required : Amazon.EC2.HttpTokensState.Optional,
@@ -633,6 +637,13 @@ internal static class ServerLaunch
             DisableApiStop = spec.StopProtection,
             InstanceInitiatedShutdownBehavior = Amazon.EC2.ShutdownBehavior.FindValue(spec.ShutdownBehavior),
         };
+        // AWS refuses a tag specification without tags (several servers with no other tags)
+        if (tags.Count > 0)
+            request.TagSpecifications = new List<TagSpecification>
+            {
+                new() { ResourceType = Amazon.EC2.ResourceType.Instance, Tags = tags },
+                new() { ResourceType = Amazon.EC2.ResourceType.Volume, Tags = tags },
+            };
         if (disks.Count > 0) request.BlockDeviceMappings = disks;
         if (spec.Tenancy != "default" || spec.PlacementGroup.Length > 0)
         {
@@ -644,25 +655,72 @@ internal static class ServerLaunch
         if (spec.UserData.Length > 0) request.UserData = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(spec.UserData));
 
         var res = await ec2.RunInstancesAsync(request, ct);
-        var launched = L(res.Reservation?.Instances).FirstOrDefault();
-        string id = launched?.InstanceId ?? "";
-        Log.Write($"New server: launched {spec.Name} ({id}) in {spec.Region}: {spec.InstanceType}, image {spec.ImageId}, " +
-                  $"{spec.Interfaces.Count} interface(s), {1 + spec.DataDisks.Count} disk(s)");
+        // AWS numbers the servers of one request 0, 1, 2 ... (AmiLaunchIndex): that order gives the names
+        var launched = L(res.Reservation?.Instances).OrderBy(i => N(i.AmiLaunchIndex)).ToList();
+        var servers = launched.Select((inst, n) => (Id: inst.InstanceId ?? "", Name: n < names.Count ? names[n] : names[^1])).ToList();
+        Log.Write($"New server: launched {string.Join(", ", servers.Select(x => $"{x.Name} ({x.Id})"))} in {spec.Region}: " +
+                  $"{spec.InstanceType}, image {spec.ImageId}, {spec.Interfaces.Count} interface(s), {1 + spec.DataDisks.Count} disk(s)");
+
+        var warnings = new List<string>();
+        if (several) await NameServersAsync(ec2, servers, warnings, ct);
 
         // source/destination check is set on each interface after launch
-        var warnings = new List<string>();
-        for (int n = 0; n < spec.Interfaces.Count; n++)
+        foreach (var inst in launched)
+            for (int n = 0; n < spec.Interfaces.Count; n++)
+            {
+                if (spec.Interfaces[n].SourceDestCheck) continue;
+                var eniId = L(inst.NetworkInterfaces).FirstOrDefault(e => N(e.Attachment?.DeviceIndex) == n)?.NetworkInterfaceId;
+                try
+                {
+                    if (string.IsNullOrEmpty(eniId)) throw new InvalidOperationException("its network interface wasn't reported");
+                    await ec2.ModifyNetworkInterfaceAttributeAsync(new ModifyNetworkInterfaceAttributeRequest { NetworkInterfaceId = eniId, SourceDestCheck = false }, ct);
+                }
+                catch (Exception ex)
+                {
+                    string who = several ? $" on {servers.FirstOrDefault(x => x.Id == inst.InstanceId).Name}" : "";
+                    warnings.Add($"source/destination check is still on for interface {n + 1}{who} ({Aws.Describe(ex)})");
+                }
+            }
+        return (servers, string.Join("; ", warnings));
+    }
+
+    /// <summary>
+    /// Several servers from one request: name each one, then its disks (AWS lists a new server's disks only once
+    /// they're attached, a few seconds after launch; up to ~30 s is waited for them).
+    /// </summary>
+    private static async Task NameServersAsync(AmazonEC2Client ec2, List<(string Id, string Name)> servers, List<string> warnings, CancellationToken ct)
+    {
+        var unnamed = new List<string>();
+        foreach (var (id, name) in servers)
         {
-            if (spec.Interfaces[n].SourceDestCheck) continue;
-            var eniId = L(launched?.NetworkInterfaces).FirstOrDefault(e => N(e.Attachment?.DeviceIndex) == n)?.NetworkInterfaceId;
+            try { await ec2.CreateTagsAsync(new CreateTagsRequest { Resources = new List<string> { id }, Tags = new List<Tag> { new("Name", name) } }, ct); }
+            catch (Exception ex) { unnamed.Add(name); Log.Write($"New server: couldn't name {id} {name}: {Aws.Describe(ex)}"); }
+        }
+        if (unnamed.Count > 0) warnings.Add($"{string.Join(", ", unnamed)} couldn't be named (they're launched without a Name tag)");
+
+        var pending = servers.Where(x => !unnamed.Contains(x.Name)).ToDictionary(x => x.Id, x => x.Name);
+        for (int attempt = 0; attempt < 10 && pending.Count > 0; attempt++)
+        {
+            await Task.Delay(3000, ct);
             try
             {
-                if (string.IsNullOrEmpty(eniId)) throw new InvalidOperationException("its network interface wasn't reported");
-                await ec2.ModifyNetworkInterfaceAttributeAsync(new ModifyNetworkInterfaceAttributeRequest { NetworkInterfaceId = eniId, SourceDestCheck = false }, ct);
+                var res = await ec2.DescribeInstancesAsync(new DescribeInstancesRequest { InstanceIds = pending.Keys.ToList() }, ct);
+                foreach (var inst in L(res.Reservations).SelectMany(r => L(r.Instances)))
+                {
+                    var volumes = L(inst.BlockDeviceMappings).Select(m => m.Ebs?.VolumeId).Where(v => !string.IsNullOrEmpty(v)).ToList();
+                    if (volumes.Count == 0 || !pending.TryGetValue(inst.InstanceId, out string name)) continue;
+                    await ec2.CreateTagsAsync(new CreateTagsRequest { Resources = volumes, Tags = new List<Tag> { new("Name", name) } }, ct);
+                    pending.Remove(inst.InstanceId);
+                }
             }
-            catch (Exception ex) { warnings.Add($"source/destination check is still on for interface {n + 1} ({Aws.Describe(ex)})"); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { Log.Write("New server: naming disks: " + Aws.Describe(ex)); }
         }
-        return (id, string.Join("; ", warnings));
+        if (pending.Count > 0)
+        {
+            Log.Write($"New server: disks not named for {string.Join(", ", pending.Values)}");
+            warnings.Add($"the disks of {string.Join(", ", pending.Values)} weren't named (the servers themselves are)");
+        }
     }
 
     private static BlockDeviceMapping Mapping(string device, DiskSpec disk, bool encrypted)

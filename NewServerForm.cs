@@ -7,16 +7,19 @@ namespace SwitchboardRM;
 
 /// <summary>
 /// AWS > New server, or "New server like this one" (pre-filled from a server). Four screens with Back / Next:
-///   1. Server: region, image, instance type (with on-demand prices), name, tags, system disk, extra data disks
+///   1. Server: region, image, instance type (with on-demand prices), name and how many, tags, system disk, extra data disks
 ///   2. Network: VPC, subnet, tenancy, placement group, hostname, and the network interfaces (addresses, security groups ...)
 ///   3. Access and protection: instance profile, key pair, protections, shutdown behaviour, monitoring, metadata, user data
 ///   4. Review: everything, with an estimated cost; Launch
 /// Choices are remembered per region. Nothing is created until Launch on the review screen.
+/// Several identical servers (How many, up to MaxServers) are numbered from the name (web → web-01, web-02 ...) and go in
+/// the chosen subnet with one launch request, or spread over ticked subnets in other zones (one request per subnet).
 /// </summary>
 internal sealed class NewServerForm : Form
 {
     private const int ColumnWidth = 400;
     private const double HoursPerMonth = 730;   // AWS's standard month
+    internal const int MaxServers = 10;
 
     private readonly string _profile;
     private readonly AppSettings _settings;
@@ -48,18 +51,22 @@ internal sealed class NewServerForm : Form
     // ---- 1. server
     private readonly ComboBox _region = new() { Width = 200, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly ComboBox _image = new() { Width = ColumnWidth, DropDownStyle = ComboBoxStyle.DropDownList, DropDownWidth = 560 };
-    private readonly ComboBox _type = new() { Width = ColumnWidth, DropDownStyle = ComboBoxStyle.DropDown, DropDownWidth = 560, AutoCompleteMode = AutoCompleteMode.SuggestAppend, AutoCompleteSource = AutoCompleteSource.ListItems };
-    private readonly TextBox _name = new() { Width = ColumnWidth };
+    // typeable, filtered by ComboSearch (not WinForms' AutoComplete, whose suggestion list Windows draws white)
+    private readonly ComboBox _type = new() { Width = ColumnWidth, DropDownStyle = ComboBoxStyle.DropDown, DropDownWidth = 560 };
+    private List<TypeChoice> _allTypes = new();   // every type for the image; _type.Items may be filtered while typing
+    private readonly TextBox _name = new() { Width = ColumnWidth - 150 };
+    private readonly NumericUpDown _count = new() { Minimum = 1, Maximum = MaxServers, Value = 1, Width = 60 };
     private readonly TextBox _tags = new() { Width = ColumnWidth, Height = 64, Multiline = true, ScrollBars = ScrollBars.Vertical, AcceptsReturn = true };
     private readonly ThemedCheckBox _tagCreatedBy = new() { AutoSize = true, Margin = new Padding(0, 4, 0, 0) };
     private readonly NumericUpDown _rootGb = new() { Minimum = 8, Maximum = 65536, Value = 30, Width = 90 };
     private readonly ComboBox _rootType = DiskTypeBox();
     private readonly ThemedCheckBox _encrypted = new() { Text = "Encrypt the disks", AutoSize = true, Checked = true, Margin = new Padding(0, 8, 0, 0) };
     private readonly FlowLayoutPanel _dataDisks = new() { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Margin = new Padding(0) };
-    private readonly Label _typeNote, _nameWarning, _diskCost;
+    private readonly Label _typeNote, _nameWarning, _diskCost, _namesNote;
 
     // ---- 2. network
     private readonly Label _vpcLabel;
+    private readonly Label _subnetLabel = FieldLabel("Subnet");   // the first field when the VPC row is hidden
     private readonly ComboBox _vpc = new() { Width = ColumnWidth, DropDownStyle = ComboBoxStyle.DropDownList, DropDownWidth = 520 };
     private readonly ComboBox _subnet = new() { Width = ColumnWidth, DropDownStyle = ComboBoxStyle.DropDownList, DropDownWidth = 560 };
     private readonly ComboBox _tenancy = new() { Width = 200, DropDownStyle = ComboBoxStyle.DropDownList };
@@ -70,6 +77,10 @@ internal sealed class NewServerForm : Form
     private readonly FlowLayoutPanel _interfaces = new() { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false, Margin = new Padding(0) };
     private readonly Button _addInterface = new() { Text = "Add network interface", AutoSize = true, Margin = new Padding(0, 8, 0, 0) };
     private readonly Label _interfaceNote;
+    private readonly ThemedCheckBox _spread = new() { Text = "Spread across availability zones", AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
+    private readonly CheckedListBox _spreadList = new() { Width = ColumnWidth, Height = 96, CheckOnClick = true, IntegralHeight = false };
+    private readonly Label _spreadNote;
+    private string _spreadFor = "";   // the primary subnet the spread list was filled for
 
     // ---- 3. access and protection
     private readonly ComboBox _instanceProfile = new() { Width = ColumnWidth, DropDownStyle = ComboBoxStyle.DropDownList, DropDownWidth = 520 };
@@ -88,6 +99,8 @@ internal sealed class NewServerForm : Form
 
     public string LaunchedId { get; private set; } = "";
     public string LaunchedName { get; private set; } = "";
+    /// <summary>Every server launched (several when How many was more than 1), in name order.</summary>
+    public List<(string Id, string Name)> LaunchedServers { get; private set; } = new();
     public string LaunchedRegion { get; private set; } = "";
     public string LaunchWarning { get; private set; } = "";
 
@@ -124,6 +137,8 @@ internal sealed class NewServerForm : Form
 
         _typeNote = Note("");
         _nameWarning = Note("", accent: true);
+        _namesNote = Note("");
+        _spreadNote = Note("");
         _diskCost = Note("");
         _vpcLabel = FieldLabel("VPC", first: true);
         _interfaceNote = Note("", width: ColumnWidth * 2);
@@ -164,12 +179,15 @@ internal sealed class NewServerForm : Form
         _next.Click += async (_, _) => await NextAsync();
         _region.SelectedIndexChanged += async (_, _) => await LoadRegionAsync();
         _image.SelectedIndexChanged += async (_, _) => await ImageChangedAsync();
+        ComboSearch.Attach(_type, () => _allTypes);
         _type.SelectedIndexChanged += (_, _) => UpdateInterfaceLimits();
         _type.TextChanged += (_, _) => UpdateInterfaceLimits();
         _vpc.SelectedIndexChanged += (_, _) => FillVpcLists();
         _subnet.SelectedIndexChanged += (_, _) => SubnetChanged();
         _instanceProfile.SelectedIndexChanged += (_, _) => UpdateProfileWarning();
         _name.TextChanged += (_, _) => UpdateNameWarning();
+        _count.ValueChanged += (_, _) => CountChanged();
+        _spread.CheckedChanged += (_, _) => UpdateSpread();
         _rootGb.ValueChanged += (_, _) => UpdateDiskCost();
         _rootType.SelectedIndexChanged += (_, _) => UpdateDiskCost();
         _addInterface.Click += (_, _) => AddInterface(null);
@@ -194,7 +212,9 @@ internal sealed class NewServerForm : Form
             FieldLabel("Image"), _image,
             Note("AWS's current Windows Server and Linux images, then your own images (newest first)."),
             FieldLabel("Instance type"), _type, _typeNote,
-            FieldLabel("Name"), _name, _nameWarning,
+            FieldLabel("Name"),
+            Row(_name, new Label { Text = "How many", AutoSize = true, Margin = new Padding(12, 6, 6, 0) }, _count),
+            _namesNote, _nameWarning,
             FieldLabel("Tags (optional, one per line: Key=Value)"), _tags,
             _tagCreatedBy,
         });
@@ -220,7 +240,8 @@ internal sealed class NewServerForm : Form
         left.Controls.AddRange(new Control[]
         {
             _vpcLabel, _vpc,
-            FieldLabel("Subnet"), _subnet, usedLink,
+            _subnetLabel, _subnet, usedLink,
+            _spread, _spreadList, _spreadNote,
             FieldLabel("Tenancy"), _tenancy,
             Note("Dedicated runs on hardware used only by your account (charged more; prices shown are for shared)."),
             FieldLabel("Placement group"), _placementGroup,
@@ -268,7 +289,7 @@ internal sealed class NewServerForm : Form
         _host.ResumeLayout();
         _host.AutoScrollPosition = new Point(0, 0);
         _back.Enabled = _page > 0;
-        _next.Text = _page == _pages.Length - 1 ? "Launch" : "Next >";
+        _next.Text = _page == _pages.Length - 1 ? LaunchText() : "Next >";
         for (int i = 0; i < _stepButtons.Count; i++)
         {
             // the current step highlighted and bold, after the theme (which would reset them)
@@ -405,6 +426,8 @@ internal sealed class NewServerForm : Form
             _vpc.Items.Clear();
             _vpc.Items.AddRange(vpcs.Cast<object>().ToArray());
             _vpcLabel.Visible = _vpc.Visible = vpcs.Count > 1;
+            // then Subnet is the column's first field: no gap above it, level with Hostname in the other column
+            _subnetLabel.Margin = new Padding(0, _vpc.Visible ? 10 : 0, 0, 3);
             string wantSubnet = Cloning && _clone.Interfaces.Count > 0 ? _clone.Interfaces[0].SubnetId : remembered?.SubnetId ?? "";
             string wantVpc = subnets.FirstOrDefault(s => s.Id == wantSubnet)?.VpcId ?? (Cloning ? _clone.VpcId : "");
             Select(_vpc, vpcs.FirstOrDefault(v => v.Id == wantVpc) ?? vpcs.FirstOrDefault(v => v.Flag) ?? vpcs.FirstOrDefault());
@@ -461,6 +484,7 @@ internal sealed class NewServerForm : Form
         foreach (var t in types)
             t.Hourly = _instancePrices != null && _instancePrices.TryGetValue(t.Name, out var p) ? p : double.NaN;
 
+        _allTypes = types.ToList();
         _type.BeginUpdate();
         _type.Items.Clear();
         _type.Items.AddRange(types.Cast<object>().ToArray());
@@ -561,6 +585,7 @@ internal sealed class NewServerForm : Form
     private void SubnetChanged()
     {
         foreach (var editor in Editors()) editor.SetZone(Zone, _subnet.SelectedItem as NamedChoice);
+        UpdateSpread();
     }
 
     private List<InterfaceEditor> Editors() => _interfaces.Controls.OfType<InterfaceEditor>().ToList();
@@ -568,6 +593,7 @@ internal sealed class NewServerForm : Form
     private void AddInterface(InterfaceSpec from)
     {
         var editor = new InterfaceEditor(Editors().Count);
+        editor.SetSeveral(Count > 1);
         editor.SetChoices(VpcSubnets(), VpcGroups(), Zone);
         editor.SetZone(Zone, _subnet.SelectedItem as NamedChoice);
         if (from != null) editor.Load(from);
@@ -583,7 +609,7 @@ internal sealed class NewServerForm : Form
         foreach (var e in Editors()) e.SetIndex(n++);
     }
 
-    private TypeChoice SelectedType => _type.Items.Cast<TypeChoice>().FirstOrDefault(t => t.Name == TypeName(_type.Text));
+    private TypeChoice SelectedType => _allTypes.FirstOrDefault(t => t.Name == TypeName(_type.Text));
 
     private void UpdateInterfaceLimits()
     {
@@ -595,6 +621,104 @@ internal sealed class NewServerForm : Form
             $"{type.Name} allows up to {max} network interface(s) and {type.MaxIpsPerInterface} IPv4 address(es) per interface." +
             (count > 1 ? " A public IPv4 address can only be given at launch to a server with a single interface." : "");
         foreach (var e in Editors()) e.SetPublicIpAllowed(count == 1);
+        if (Count > 1)
+            _interfaceNote.Text = (_interfaceNote.Text + " Each of the servers gets automatic private addresses: specific ones " +
+                                   "can only be given to a single server.").Trim();
+        UpdateSpread();
+    }
+
+    // ================================================================== several servers
+
+    private int Count => (int)_count.Value;
+
+    /// <summary>
+    /// The names for <paramref name="count"/> servers: the name as typed for one; numbered for several, counting on from
+    /// a number the name already ends in (web-05 → web-05, web-06 ...), else from 01 (web → web-01, web-02 ...).
+    /// </summary>
+    internal static List<string> NamesFor(string name, int count)
+    {
+        name = (name ?? "").Trim();
+        if (count <= 1) return new List<string> { name };
+        var m = System.Text.RegularExpressions.Regex.Match(name, @"^(.*?)(\d+)$");
+        string prefix = m.Success ? m.Groups[1].Value : name.Length == 0 || "-_. ".Contains(name[^1]) ? name : name + "-";
+        int start = m.Success && int.TryParse(m.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int n) ? n : 1;
+        int width = m.Success ? m.Groups[2].Value.Length : 2;
+        return Enumerable.Range(start, count).Select(i => prefix + i.ToString(CultureInfo.InvariantCulture).PadLeft(width, '0')).ToList();
+    }
+
+    private List<string> Names() => NamesFor(_name.Text, Count);
+
+    private void CountChanged()
+    {
+        foreach (var e in Editors()) e.SetSeveral(Count > 1);
+        _next.Text = _page == _pages.Length - 1 ? LaunchText() : "Next >";
+        UpdateNameWarning();
+        UpdateInterfaceLimits();
+    }
+
+    private string LaunchText() => Count > 1 ? $"Launch {Count} servers" : "Launch";
+
+    /// <summary>
+    /// The subnets the servers go in, in order: the chosen one first, then the ticked ones (spreading); the names are
+    /// dealt out over them in turn.
+    /// </summary>
+    private List<NamedChoice> LaunchSubnets()
+    {
+        var list = new List<NamedChoice>();
+        if (_subnet.SelectedItem is NamedChoice primary) list.Add(primary);
+        if (Spreading) list.AddRange(_spreadList.CheckedItems.Cast<NamedChoice>());
+        return list.Take(Math.Max(1, Count)).ToList();
+    }
+
+    private bool Spreading => Count > 1 && Editors().Count == 1 && _spread.Checked;
+
+    /// <summary>The spreading option: offered for several servers with one network interface (extra interfaces are tied
+    /// to the primary's zone); the list is the VPC's other subnets, the ones like the chosen one ticked.</summary>
+    private void UpdateSpread()
+    {
+        bool several = Count > 1;
+        bool possible = several && Editors().Count == 1;
+        _spread.Visible = several;
+        _spread.Enabled = possible;
+        _spreadList.Visible = possible && _spread.Checked;
+        var primary = _subnet.SelectedItem as NamedChoice;
+        if (primary != null && _spreadFor != primary.Id)
+        {
+            _spreadFor = primary.Id;
+            _spreadList.Items.Clear();
+            var others = VpcSubnets().Where(x => x.Id != primary.Id).OrderBy(x => x.Zone).ThenBy(x => x.Name).ToList();
+            var zonesTaken = new HashSet<string> { primary.Zone };
+            foreach (var other in others)
+            {
+                bool like = other.Zone != primary.Zone && SubnetStem(other) == SubnetStem(primary) && zonesTaken.Add(other.Zone);
+                _spreadList.Items.Add(other, like);
+            }
+        }
+        if (!several) _spreadNote.Text = "";
+        else if (!possible) _spreadNote.Text = "Spreading needs a single network interface (extra interfaces must be in the primary's zone).";
+        else if (!_spread.Checked) _spreadNote.Text = $"All {Count} servers go in this subnet.";
+        else
+        {
+            var subnets = LaunchSubnets();
+            var names = Names();
+            _spreadNote.Text = subnets.Count < 2 ? "Tick the subnets to use as well as this one (the ones like it in other zones are ticked for you)."
+                : string.Join(", ", names.Select((nm, i) => $"{nm} in {SubnetLabel(subnets[i % subnets.Count])}")) + ".";
+        }
+    }
+
+    private static string SubnetLabel(NamedChoice subnet) =>
+        (subnet.Name.Length > 0 ? subnet.Name : subnet.Id) + (subnet.Zone.Length > 0 ? $" ({subnet.Zone})" : "");
+
+    /// <summary>A subnet's name without its zone ("private-a", "private-eu-west-1a" and "private-1a" are all "private"; "app (AZ1)" is "app"),
+    /// to find the same kind of subnet in other zones.</summary>
+    internal static string SubnetStem(NamedChoice subnet)
+    {
+        string name = (subnet.Name ?? "").ToLowerInvariant();
+        if (name.Length == 0) return "\0" + subnet.Id;   // unnamed: like nothing else
+        string zone = (subnet.Zone ?? "").ToLowerInvariant();
+        if (zone.Length > 0) name = name.Replace(zone, "");
+        name = System.Text.RegularExpressions.Regex.Replace(name, @"[-_ .(]+(az\d+|\d?[a-z])\)?$", "");
+        return name.Trim('-', '_', ' ', '.');
     }
 
     private async Task ShowUsedAddressesAsync()
@@ -670,7 +794,13 @@ internal sealed class NewServerForm : Form
     private void UpdateNameWarning()
     {
         string name = _name.Text.Trim();
-        _nameWarning.Text = name.Length > 0 && _nameInUse(SelectedRegion, name) ? $"A server named {name} already exists in {SelectedRegion}." : "";
+        var names = Names();
+        _namesNote.Text = Count > 1 && name.Length > 0 ? $"Named {names[0]} to {names[^1]}: {string.Join(", ", names)}." : "";
+        var used = name.Length > 0 ? names.Where(nm => _nameInUse(SelectedRegion, nm)).ToList() : new List<string>();
+        _nameWarning.Text = used.Count == 0 ? ""
+            : used.Count == 1 ? $"A server named {used[0]} already exists in {SelectedRegion}."
+            : $"Servers named {string.Join(", ", used)} already exist in {SelectedRegion}.";
+        UpdateSpread();
     }
 
     private void UpdateProfileWarning()
@@ -687,8 +817,8 @@ internal sealed class NewServerForm : Form
         if (_image.SelectedItem is not ImageChoice) return "Choose an image.";
         string type = TypeName(_type.Text);
         if (type.Length == 0) return "Choose an instance type.";
-        if (_type.Items.Count > 0 && SelectedType == null) return $"{type} isn't an instance type that can run this image here.";
-        if (_name.Text.Trim().Length == 0) return "Enter a name for the server.";
+        if (_allTypes.Count > 0 && SelectedType == null) return $"{type} isn't an instance type that can run this image here.";
+        if (_name.Text.Trim().Length == 0) return Count > 1 ? "Enter a name for the servers." : "Enter a name for the server.";
         ParseTags(out var tagProblem);
         return tagProblem;
     }
@@ -696,6 +826,7 @@ internal sealed class NewServerForm : Form
     private async Task<string> CheckNetworkPageAsync()
     {
         if (_subnet.SelectedItem is not NamedChoice primarySubnet) return "Choose a subnet.";
+        if (Spreading && LaunchSubnets().Count < 2) return "Tick at least one other subnet to spread the servers across, or untick Spread across availability zones.";
         var editors = Editors();
         var addresses = new List<(int Index, string Ip, NamedChoice Subnet)>();
         for (int n = 0; n < editors.Count; n++)
@@ -791,8 +922,11 @@ internal sealed class NewServerForm : Form
         void Line(string label, string value) => sb.Append($"{label,-22}{value}\r\n");
         void Heading(string text) => sb.Append("\r\n" + text + "\r\n");
 
-        sb.Append("SERVER\r\n");
-        Line("Name", spec.Name);
+        var names = Names();
+        int count = names.Count;
+        sb.Append(count > 1 ? "SERVERS\r\n" : "SERVER\r\n");
+        if (count > 1) Line("Servers", $"{count}: {string.Join(", ", names)}");
+        else Line("Name", spec.Name);
         Line("Region", spec.Region);
         Line("Image", $"{image.Name}  ({image.Id})");
         Line("Instance type", type?.ToString() ?? spec.InstanceType);
@@ -802,7 +936,8 @@ internal sealed class NewServerForm : Form
         if (spec.Tags.Count > 0) Line("Tags", string.Join(", ", spec.Tags.Select(t => $"{t.Key}={t.Value}")));
 
         Heading("NETWORK");
-        Line("Subnet", (_subnet.SelectedItem as NamedChoice)?.ToString() ?? "");
+        if (Spreading) Line("Subnets", "spread: " + string.Join(", ", LaunchSubnets().Select(SubnetLabel)));
+        else Line("Subnet", (_subnet.SelectedItem as NamedChoice)?.ToString() ?? "");
         Line("Tenancy", spec.Tenancy == "dedicated" ? "dedicated instance" : "shared");
         if (spec.PlacementGroup.Length > 0) Line("Placement group", spec.PlacementGroup);
         Line("Hostname", (spec.HostnameType == "resource-name" ? "instance-ID name" : "IP name") +
@@ -837,44 +972,77 @@ internal sealed class NewServerForm : Form
         double? hourly = type != null && !double.IsNaN(type.Hourly) ? type.Hourly : null;
         var diskCosts = new[] { spec.RootDisk }.Concat(spec.DataDisks).Select(DiskMonthly).ToList();
         double? disks = diskCosts.All(c => c.HasValue) ? diskCosts.Sum(c => c.Value) : null;
-        Line("Instance", hourly.HasValue ? $"${hourly.Value:0.0###}/hour, ~${hourly.Value * HoursPerMonth:N2}/month" : "price unavailable");
-        Line("Disks", disks.HasValue ? $"~${disks.Value:N2}/month" : "price unavailable");
-        if (hourly.HasValue && disks.HasValue) Line("Total", $"~${hourly.Value * HoursPerMonth + disks.Value:N2}/month (730 hours)");
+        string each = count > 1 ? " each" : "";
+        Line("Instance", hourly.HasValue ? $"${hourly.Value:0.0###}/hour, ~${hourly.Value * HoursPerMonth:N2}/month{each}" : "price unavailable");
+        Line("Disks", disks.HasValue ? $"~${disks.Value:N2}/month{each}" : "price unavailable");
+        if (hourly.HasValue && disks.HasValue)
+            Line("Total", count > 1 ? $"~${(hourly.Value * HoursPerMonth + disks.Value) * count:N2}/month for {count} servers (730 hours)"
+                                    : $"~${hourly.Value * HoursPerMonth + disks.Value:N2}/month (730 hours)");
         if (spec.Tenancy == "dedicated") sb.Append("Dedicated tenancy costs more than the shared price shown.\r\n");
         if (_nameWarning.Text.Length > 0) sb.Append("\r\n" + _nameWarning.Text + "\r\n");
-        sb.Append("\r\nLaunch starts the server straight away (and its charges).");
+        sb.Append(count > 1 ? $"\r\nLaunch starts the {count} servers straight away (and their charges)."
+                            : "\r\nLaunch starts the server straight away (and its charges).");
         return sb.ToString();
     }
 
     private async Task LaunchAsync()
     {
         var spec = BuildSpec();
-        Busy(true, $"Launching {spec.Name} ...");
+        var names = Names();
+        var subnets = LaunchSubnets();
+        // the names dealt out over the subnets in turn; one launch request per subnet (all of a subnet's start or none do)
+        var groups = names.Select((nm, i) => (Name: nm, Subnet: subnets.Count > 0 ? subnets[i % subnets.Count] : null))
+                          .GroupBy(x => x.Subnet?.Id ?? "")
+                          .Select(g => (Subnet: g.First().Subnet, Names: g.Select(x => x.Name).ToList())).ToList();
         _back.Enabled = false;
-        try
+        var launched = new List<(string Id, string Name)>();
+        var warnings = new List<string>();
+        var failed = new List<string>();
+        string lastError = "";
+        for (int g = 0; g < groups.Count; g++)
         {
-            var (id, warning) = await ServerLaunch.LaunchAsync(_profile, spec, _cts.Token);
-            LaunchedId = id;
-            LaunchWarning = warning;
-            LaunchedName = spec.Name;
-            LaunchedRegion = spec.Region;
-            _settings.LaunchDefaults[spec.Region] = new LaunchDefault
+            var (subnet, groupNames) = groups[g];
+            string what = groupNames.Count == 1 ? groupNames[0] : $"{groupNames[0]} ... {groupNames[^1]}";
+            Busy(true, groups.Count > 1 ? $"Launching {what} in {SubnetLabel(subnet)} ({g + 1} of {groups.Count}) ..." : $"Launching {what} ...");
+            try
             {
-                SubnetId = spec.Interfaces[0].SubnetId, SecurityGroupIds = spec.Interfaces[0].SecurityGroupIds,
-                InstanceProfile = spec.InstanceProfile, InstanceType = spec.InstanceType, KeyName = spec.KeyName,
-                DiskType = spec.RootDisk.Type,
-            };
-            _settings.Save();
-            DialogResult = DialogResult.OK;
-            Close();
+                var (servers, warning) = await ServerLaunch.LaunchAsync(_profile, spec, groupNames, subnet?.Id ?? "", _cts.Token);
+                launched.AddRange(servers);
+                if (warning.Length > 0) warnings.Add(warning);
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception ex)
+            {
+                Log.Write($"New server: launch of {string.Join(", ", groupNames)} failed: " + Aws.Describe(ex));
+                lastError = Aws.Friendly(ex);
+                failed.Add($"{string.Join(", ", groupNames)}{(groups.Count > 1 ? $" in {SubnetLabel(subnet)}" : "")}: {lastError}");
+            }
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
+
+        if (launched.Count == 0)
         {
-            Log.Write("New server: launch failed: " + ex.Message);
-            Busy(false, "AWS didn't launch the server: " + Aws.Friendly(ex), accent: true);
+            Busy(false, (names.Count > 1 ? "AWS didn't launch the servers: " : "AWS didn't launch the server: ") + lastError, accent: true);
             _back.Enabled = true;
+            return;
         }
+        // some of a spread launch failed: the rest are running, so say which and close (they're in the list)
+        if (failed.Count > 0) warnings.Insert(0, "these weren't launched: " + string.Join("; ", failed));
+
+        launched = names.Select(nm => launched.FirstOrDefault(x => x.Name == nm)).Where(x => x.Id != null).ToList();
+        LaunchedServers = launched;
+        LaunchedId = launched[0].Id;
+        LaunchedName = launched.Count == 1 ? launched[0].Name : $"{launched.Count} servers ({string.Join(", ", launched.Select(x => x.Name))})";
+        LaunchWarning = string.Join("; ", warnings);
+        LaunchedRegion = spec.Region;
+        _settings.LaunchDefaults[spec.Region] = new LaunchDefault
+        {
+            SubnetId = spec.Interfaces[0].SubnetId, SecurityGroupIds = spec.Interfaces[0].SecurityGroupIds,
+            InstanceProfile = spec.InstanceProfile, InstanceType = spec.InstanceType, KeyName = spec.KeyName,
+            DiskType = spec.RootDisk.Type,
+        };
+        _settings.Save();
+        DialogResult = DialogResult.OK;
+        Close();
     }
 
     // ================================================================== small helpers
@@ -975,6 +1143,7 @@ internal sealed class InterfaceEditor : FlowLayoutPanel
     private readonly Label _ipv6Note = NewServerForm.Note("");
     private List<NamedChoice> _subnets = new();
     private int _index;
+    private bool _several;
 
     public event Action RemoveRequested;
 
@@ -1018,6 +1187,14 @@ internal sealed class InterfaceEditor : FlowLayoutPanel
         _subnetLabel.Visible = _subnet.Visible = index > 0;
         _remove.Visible = index > 0;
         _publicIp.Visible = index == 0;
+    }
+
+    /// <summary>Several servers: each gets automatic addresses, so specific ones can't be entered.</summary>
+    public void SetSeveral(bool several)
+    {
+        _several = several;
+        _privateIp.Enabled = !several;
+        _privateIp.PlaceholderText = several ? "Automatic (several servers)" : "Automatic";
     }
 
     public void SetPublicIpAllowed(bool allowed)
@@ -1081,7 +1258,7 @@ internal sealed class InterfaceEditor : FlowLayoutPanel
         {
             SubnetId = (_subnet.SelectedItem as NamedChoice)?.Id ?? "",
             SecurityGroupIds = _groups.CheckedItems.Cast<NamedChoice>().Select(g => g.Id).ToList(),
-            PrivateIp = _privateIp.Text.Trim(),
+            PrivateIp = _several ? "" : _privateIp.Text.Trim(),
             Ipv6Count = (int)_ipv6.Value,
             Description = _description.Text.Trim(),
             PublicIp = _publicIp.Visible && _publicIp.Enabled && _publicIp.Checked,
@@ -1094,10 +1271,69 @@ internal sealed class InterfaceEditor : FlowLayoutPanel
             else
             {
                 spec.SecondaryIps = secondary.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim()).ToList();
-                if (spec.PrivateIp.Length == 0) problem = "to give specific secondary addresses, give the primary address too.";
+                if (_several) problem = "for several servers, give the number of secondary addresses, not specific ones.";
+                else if (spec.PrivateIp.Length == 0) problem = "to give specific secondary addresses, give the primary address too.";
             }
         }
         if (_index > 0 && spec.SubnetId.Length == 0) problem ??= "choose a subnet.";
         return spec;
+    }
+}
+
+/// <summary>
+/// Type-to-search for a typeable drop-down: as the user types, its own list (themed like every other) shows the items
+/// containing the text, those starting with it first, and opens. Used instead of WinForms' AutoComplete, whose
+/// suggestion list is a separate window Windows draws white whatever the colours it's given.
+/// </summary>
+internal static class ComboSearch
+{
+    public static void Attach<T>(ComboBox box, Func<IReadOnlyList<T>> all)
+    {
+        bool filtering = false;
+        void Fill(IEnumerable<T> items)
+        {
+            box.BeginUpdate();
+            box.Items.Clear();
+            box.Items.AddRange(items.Cast<object>().ToArray());
+            box.EndUpdate();
+        }
+        // TextUpdate is raised only for the user's typing, never for text set by code
+        box.TextUpdate += (_, _) =>
+        {
+            if (filtering) return;
+            filtering = true;
+            try
+            {
+                string text = box.Text;
+                int caret = box.SelectionStart;
+                string want = text.Trim();
+                var matches = want.Length == 0 ? all().ToList()
+                    : all().Where(i => (i?.ToString() ?? "").Contains(want, StringComparison.OrdinalIgnoreCase))
+                           .OrderBy(i => (i?.ToString() ?? "").StartsWith(want, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                           .ToList();
+                Fill(matches);
+                bool open = want.Length > 0 && matches.Count > 0;
+                if (box.DroppedDown != open) box.DroppedDown = open;
+                // emptying the list (and opening it) replaces or selects the text: put back what was typed
+                box.Text = text;
+                box.SelectionStart = Math.Min(caret, text.Length);
+                box.SelectionLength = 0;
+                if (open) Cursor.Current = Cursors.Default;   // opening the list from code hides the mouse pointer
+            }
+            finally { filtering = false; }
+        };
+        // opened with the arrow or Alt+Down: every item, not what the last search left
+        box.DropDown += (_, _) =>
+        {
+            if (filtering || box.Items.Count == all().Count) return;
+            filtering = true;
+            try
+            {
+                string text = box.Text;
+                Fill(all());
+                box.Text = text;
+            }
+            finally { filtering = false; }
+        };
     }
 }

@@ -63,18 +63,20 @@ internal sealed class ChipToggle : CheckBox
 }
 
 /// <summary>
-/// Holds the server list and gives it a thin themed scroll bar instead of Windows' own: the list is made wider than
-/// this panel by the width of its native vertical bar, so that bar is clipped out of sight, and a slim bar in its own
-/// strip at the right shows and sets the position. The horizontal bar (only when columns don't fit) is left as it is.
+/// Holds the server list and gives it thin themed scroll bars instead of Windows' own: the list is made wider (and
+/// taller) than its inner clip panel by the size of its native bars, so those are clipped out of sight, and slim bars
+/// in their own strips (right, and bottom when the columns don't fit) show and set the position.
 /// </summary>
 internal sealed class ListScrollHost : Panel
 {
     private readonly ThemedListView _list;
-    // the list sits in this inner panel, which clips off the native bar; the thin bar gets the strip to its right
+    // the list sits in this inner panel, which clips off the native bars; the thin bars get the strips beside it
     private readonly Panel _clip = new() { Location = Point.Empty };
-    private bool _hasBar, _dragging, _hover;
+    private bool _hasV, _hasH;
+    private Rectangle _vTrack, _vThumb, _hTrack, _hThumb;
+    private int _dragging;   // 0 = none, 1 = vertical, 2 = horizontal
+    private int _hover;      // same values
     private int _dragOffset;
-    private Rectangle _track, _thumb;
 
     public ListScrollHost(ThemedListView list)
     {
@@ -88,7 +90,7 @@ internal sealed class ListScrollHost : Panel
     }
 
     private int Px(int n) => LogicalToDeviceUnits(n);
-    private int Strip => Px(10);   // the bar's own strip at the right
+    private int Strip => Px(10);   // each thin bar's own strip
 
     protected override void OnLayout(LayoutEventArgs levent)
     {
@@ -96,107 +98,171 @@ internal sealed class ListScrollHost : Panel
         Arrange();
     }
 
-    /// <summary>Size the list so its own vertical bar (if any) sits just outside this panel, behind the thin one.</summary>
+    /// <summary>Size the list so its own bars (if any) sit just outside the clip panel, behind the thin ones.</summary>
     private void Arrange()
     {
         if (!_list.IsHandleCreated) { _clip.Bounds = ClientRectangle; _list.Bounds = _clip.ClientRectangle; return; }
-        _hasBar = _list.HasVerticalBar;
-        int native = _hasBar ? SystemInformation.GetVerticalScrollBarWidthForDpi(DeviceDpi) : 0;
-        int strip = _hasBar ? Strip : 0;
-        var clip = new Rectangle(0, 0, Math.Max(0, ClientSize.Width - strip), ClientSize.Height);
+        _hasV = _list.HasVerticalBar;
+        _hasH = _list.HasHorizontalBar;
+        int nativeV = _hasV ? SystemInformation.GetVerticalScrollBarWidthForDpi(DeviceDpi) : 0;
+        int nativeH = _hasH ? SystemInformation.GetHorizontalScrollBarHeightForDpi(DeviceDpi) : 0;
+        var clip = new Rectangle(0, 0, Math.Max(0, ClientSize.Width - (_hasV ? Strip : 0)),
+                                       Math.Max(0, ClientSize.Height - (_hasH ? Strip : 0)));
         if (_clip.Bounds != clip) _clip.Bounds = clip;
-        var want = new Rectangle(0, 0, clip.Width + native, clip.Height);   // its own bar falls just outside the clip
+        var want = new Rectangle(0, 0, clip.Width + nativeV, clip.Height + nativeH);   // its own bars fall outside the clip
         if (_list.Bounds != want) _list.Bounds = want;
-        PlaceThumb();
+        PlaceThumbs();
     }
 
-    private void PlaceThumb()
+    private void PlaceThumbs()
     {
-        _track = _thumb = Rectangle.Empty;
-        if (!_hasBar || !_list.GetVerticalScroll(out int min, out int max, out int page, out int pos)) return;
-        int top = _list.HeaderBottom + Px(2);
-        _track = new Rectangle(ClientSize.Width - Strip, top, Strip, Math.Max(0, ClientSize.Height - top - Px(2)));
+        _vTrack = _vThumb = _hTrack = _hThumb = Rectangle.Empty;
+        if (_hasV && _list.GetVerticalScroll(out int min, out int max, out int page, out int pos))
+        {
+            int top = _list.HeaderBottom + Px(2);
+            _vTrack = new Rectangle(ClientSize.Width - Strip, top, Strip, Math.Max(0, _clip.Height - top - Px(2)));
+            (int at, int length) = Thumb(_vTrack.Top, _vTrack.Height, min, max, page, pos);
+            _vThumb = new Rectangle(_vTrack.Left, at, _vTrack.Width, length);
+        }
+        if (_hasH && _list.GetHorizontalScroll(out int hMin, out int hMax, out int hPage, out int hPos))
+        {
+            _hTrack = new Rectangle(Px(2), ClientSize.Height - Strip, Math.Max(0, _clip.Width - Px(4)), Strip);
+            (int at, int length) = Thumb(_hTrack.Left, _hTrack.Width, hMin, hMax, hPage, hPos);
+            _hThumb = new Rectangle(at, _hTrack.Top, length, _hTrack.Height);
+        }
+    }
+
+    private (int At, int Length) Thumb(int start, int length, int min, int max, int page, int pos)
+    {
         int range = Math.Max(1, max - min + 1);
-        int thumbH = Math.Max(Px(24), _track.Height * Math.Max(1, page) / range);
+        int thumb = Math.Min(length, Math.Max(Px(24), length * Math.Max(1, page) / range));
         int span = Math.Max(1, range - Math.Max(1, page));
-        int y = _track.Top + (_track.Height - thumbH) * Math.Clamp(pos - min, 0, span) / span;
-        _thumb = new Rectangle(_track.Left, y, _track.Width, thumbH);
+        return (start + (length - thumb) * Math.Clamp(pos - min, 0, span) / span, thumb);
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         var p = Theme.Current;
         e.Graphics.Clear(p.Surface);
-        // carry the header's bottom line across the bar's strip
+        // carry the header's bottom line across the vertical bar's strip
         int headerLine = _list.HeaderBottom - 1;
-        if (headerLine > 0)
+        if (headerLine > 0 && _hasV)
         {
             using var line = new Pen(p.Border);
             e.Graphics.DrawLine(line, _clip.Right, headerLine, ClientSize.Width, headerLine);
         }
-        if (_thumb.IsEmpty) return;
-        int w = _dragging || _hover ? Px(6) : Px(4);
-        var r = new Rectangle(_thumb.Left + (_thumb.Width - w) / 2, _thumb.Top, w, _thumb.Height);
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using var path = new GraphicsPath();
-        path.AddArc(r.Left, r.Top, w, w, 180, 180);
-        path.AddArc(r.Left, r.Bottom - w, w, w, 0, 180);
-        path.CloseFigure();
-        using var b = new SolidBrush(_dragging || _hover ? p.AccentFore : Color.FromArgb(150, p.Muted));
-        e.Graphics.FillPath(b, path);
+        DrawThumb(e.Graphics, _vThumb, vertical: true, active: _dragging == 1 || _hover == 1, p);
+        DrawThumb(e.Graphics, _hThumb, vertical: false, active: _dragging == 2 || _hover == 2, p);
     }
+
+    private void DrawThumb(Graphics g, Rectangle thumb, bool vertical, bool active, Palette p)
+    {
+        if (thumb.IsEmpty) return;
+        int w = active ? Px(6) : Px(4);
+        var r = vertical
+            ? new Rectangle(thumb.Left + (thumb.Width - w) / 2, thumb.Top, w, thumb.Height)
+            : new Rectangle(thumb.Left, thumb.Top + (thumb.Height - w) / 2, thumb.Width, w);
+        using var path = new GraphicsPath();
+        if (vertical)
+        {
+            path.AddArc(r.Left, r.Top, w, w, 180, 180);
+            path.AddArc(r.Left, r.Bottom - w, w, w, 0, 180);
+        }
+        else
+        {
+            path.AddArc(r.Right - w, r.Top, w, w, 270, 180);
+            path.AddArc(r.Left, r.Top, w, w, 90, 180);
+        }
+        path.CloseFigure();
+        using var b = new SolidBrush(active ? p.AccentFore : Color.FromArgb(150, p.Muted));
+        g.FillPath(b, path);
+    }
+
+    private int BarAt(Point pt) => _vTrack.Contains(pt) ? 1 : _hTrack.Contains(pt) ? 2 : 0;
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (_dragging)
+        if (_dragging == 1)
         {
-            int span = Math.Max(1, _track.Height - _thumb.Height);
-            double fraction = Math.Clamp((e.Y - _dragOffset - _track.Top) / (double)span, 0, 1);
-            ScrollToFraction(fraction);
+            int span = Math.Max(1, _vTrack.Height - _vThumb.Height);
+            ScrollToFraction(true, Math.Clamp((e.Y - _dragOffset - _vTrack.Top) / (double)span, 0, 1));
             return;
         }
-        bool over = _track.Contains(e.Location);
+        if (_dragging == 2)
+        {
+            int span = Math.Max(1, _hTrack.Width - _hThumb.Width);
+            ScrollToFraction(false, Math.Clamp((e.X - _dragOffset - _hTrack.Left) / (double)span, 0, 1));
+            return;
+        }
+        int over = BarAt(e.Location);
         if (over != _hover) { _hover = over; Invalidate(); }
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (_hover && !_dragging) { _hover = false; Invalidate(); }
+        if (_hover != 0 && _dragging == 0) { _hover = 0; Invalidate(); }
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
-        if (e.Button != MouseButtons.Left || _thumb.IsEmpty) return;
-        if (_thumb.Contains(e.Location)) { _dragging = true; _dragOffset = e.Y - _thumb.Top; Capture = true; Invalidate(); }
-        else if (_track.Contains(e.Location)) _list.ScrollPage(e.Y < _thumb.Top ? -1 : 1);   // a page, like a native bar
+        if (e.Button != MouseButtons.Left) return;
+        if (!_vThumb.IsEmpty && _vThumb.Contains(e.Location)) StartDrag(1, e.Y - _vThumb.Top);
+        else if (!_hThumb.IsEmpty && _hThumb.Contains(e.Location)) StartDrag(2, e.X - _hThumb.Left);
+        else if (!_vThumb.IsEmpty && _vTrack.Contains(e.Location)) _list.ScrollPage(e.Y < _vThumb.Top ? -1 : 1);   // a page, like a native bar
+        else if (!_hThumb.IsEmpty && _hTrack.Contains(e.Location)
+                 && _list.GetHorizontalScroll(out _, out _, out int page, out _))
+            _list.ScrollPixelsSideways((e.X < _hThumb.Left ? -1 : 1) * Math.Max(1, page - Px(20)));
+    }
+
+    private void StartDrag(int bar, int offset)
+    {
+        _dragging = bar;
+        _dragOffset = offset;
+        Capture = true;
+        Invalidate();
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
-        if (!_dragging) return;
-        _dragging = false;
+        if (_dragging == 0) return;
+        _dragging = 0;
         Capture = false;
-        _hover = _track.Contains(e.Location);
+        _hover = BarAt(e.Location);
         Invalidate();
     }
 
-    protected override void OnMouseWheel(MouseEventArgs e) => _list.ForwardWheel(e.Delta);
-
-    private void ScrollToFraction(double fraction)
+    protected override void OnMouseWheel(MouseEventArgs e)
     {
-        if (!_list.GetVerticalScroll(out int min, out int max, out int page, out int pos)) return;
-        int span = Math.Max(0, max - min + 1 - Math.Max(1, page));
-        _list.ScrollRows(min + (int)Math.Round(fraction * span) - pos);
+        // over the bottom bar (or with Shift) the wheel scrolls sideways, as Windows' own bars do
+        if (_hTrack.Contains(e.Location) || (ModifierKeys & Keys.Shift) != 0) _list.ScrollPixelsSideways(-e.Delta * Px(60) / 120);
+        else _list.ForwardWheel(e.Delta);
+    }
+
+    private void ScrollToFraction(bool vertical, double fraction)
+    {
+        if (vertical)
+        {
+            if (!_list.GetVerticalScroll(out int min, out int max, out int page, out int pos)) return;
+            int span = Math.Max(0, max - min + 1 - Math.Max(1, page));
+            _list.ScrollRows(min + (int)Math.Round(fraction * span) - pos);
+        }
+        else
+        {
+            if (!_list.GetHorizontalScroll(out int min, out int max, out int page, out int pos)) return;
+            int span = Math.Max(0, max - min + 1 - Math.Max(1, page));
+            _list.ScrollPixelsSideways(min + (int)Math.Round(fraction * span) - pos);
+        }
     }
 }
 
 internal static class ListNative
 {
-    public const int GWL_STYLE = -16, WS_VSCROLL = 0x00200000, SB_VERT = 1, SIF_ALL = 0x17;
+    public const int GWL_STYLE = -16, WS_VSCROLL = 0x00200000, WS_HSCROLL = 0x00100000, SB_HORZ = 0, SB_VERT = 1, SIF_ALL = 0x17;
     public const int LVM_SCROLL = 0x1014, LVM_GETHEADER = 0x101F;
 
     [StructLayout(LayoutKind.Sequential)]

@@ -295,3 +295,137 @@ internal sealed class SsoProfileForm : ProfileFormBase
         catch (Exception ex) { Error.Text = "Couldn't save to ~/.aws/config: " + ex.Message; }
     }
 }
+
+/// <summary>
+/// A profile with an IAM user's access keys: the key ID and secret go in the profile's section of ~/.aws/credentials
+/// (those two keys only; any session token or expiry there is removed, since these are long-term keys), the region in
+/// ~/.aws/config. Switchboard never removes these keys on sign-out. Check keys asks AWS who they belong to.
+/// </summary>
+internal sealed class AccessKeysProfileForm : ProfileFormBase
+{
+    private readonly string _profile;
+    private readonly TextBox _keyId = new() { Width = FieldWidth, PlaceholderText = "AKIA..." };
+    private readonly TextBox _secret = new() { Width = FieldWidth, UseSystemPasswordChar = true };
+    private readonly ComboBox _region;
+    private readonly Label _checked = new() { AutoSize = true, MaximumSize = new Size(FieldWidth, 0), Tag = "muted", Margin = new Padding(0, 6, 0, 0) };
+    private readonly string _oldSecret;
+
+    public AccessKeysProfileForm(string profile, bool isNew)
+        : base(isNew ? $"Access keys for {profile}" : $"Access keys of {profile}")
+    {
+        _profile = profile;
+        _keyId.Text = Aws.CredentialsValue(profile, "aws_access_key_id");
+        _oldSecret = Aws.CredentialsValue(profile, "aws_secret_access_key");
+        _secret.PlaceholderText = _oldSecret.Length > 0 ? "Leave empty to keep the current secret" : "";
+        _region = RegionBox(Aws.ConfigValue(profile, "region") is { Length: > 0 } r ? r : "us-east-1");
+
+        var save = OkButton(isNew ? "Save profile" : "Save");
+        save.Click += (_, _) => Save();
+        var check = new Button { Text = "Check keys", AutoSize = true, MinimumSize = new Size(110, 30), Margin = new Padding(0, 8, 0, 0) };
+        check.Click += async (_, _) => await CheckAsync(check);
+
+        Body.Controls.AddRange(new Control[]
+        {
+            FieldLabel("Access key ID", first: true), _keyId,
+            FieldLabel("Secret access key"), _secret,
+            Note("From IAM > Users > (the user) > Security credentials > Create access key. AWS shows the secret only once."),
+            FieldLabel("AWS region"), _region,
+            Note("Where your servers are."),
+            check, _checked,
+            Note("The keys are kept in ~/.aws/credentials, as \"aws configure\" does, so the AWS CLI and other tools can use " +
+                 "this profile too. Switchboard never deletes them when signing out."),
+            Error,
+            Buttons(save, CancelButtonFor()),
+        });
+        Theme.Apply(this, Theme.Current.IsDark);
+        UnsavedGuard.Attach(this);   // asks before closing with unsaved edits
+    }
+
+    private string Secret => _secret.Text.Trim().Length > 0 ? _secret.Text.Trim() : _oldSecret;
+
+    private string Problem()
+    {
+        if (!Regex.IsMatch(_keyId.Text.Trim(), @"^[A-Z0-9]{16,128}$")) return "Enter the access key ID (letters and numbers, such as AKIA...).";
+        if (Secret.Length == 0) return "Enter the secret access key.";
+        if (Secret.Any(char.IsWhiteSpace)) return "The secret access key has no spaces in it: check it was copied whole.";
+        if (!ValidRegion(_region.Text.Trim())) return "Enter an AWS region such as us-east-1 or ca-central-1.";
+        return null;
+    }
+
+    private async Task CheckAsync(Button check)
+    {
+        Error.Text = "";
+        if (Problem() is { } problem) { Error.Text = problem; return; }
+        check.Enabled = false;
+        _checked.Text = "Asking AWS ...";
+        try
+        {
+            string id = _keyId.Text.Trim(), secret = Secret, region = _region.Text.Trim();
+            string arn = await Task.Run(async () =>
+            {
+                using var sts = new Amazon.SecurityToken.AmazonSecurityTokenServiceClient(new Amazon.Runtime.BasicAWSCredentials(id, secret), Aws.Region(region));
+                return (await sts.GetCallerIdentityAsync(new Amazon.SecurityToken.Model.GetCallerIdentityRequest())).Arn;
+            });
+            _checked.Text = "These keys belong to " + arn;
+        }
+        catch (Exception ex) { _checked.Text = ""; Error.Text = "AWS didn't accept these keys: " + Aws.Friendly(ex); }
+        finally { check.Enabled = true; }
+    }
+
+    private void Save()
+    {
+        Error.Text = "";
+        if (Problem() is { } problem) { Error.Text = problem; return; }
+        try
+        {
+            Aws.SetCredentials(_profile, new Dictionary<string, string>
+            {
+                ["aws_access_key_id"] = _keyId.Text.Trim(),
+                ["aws_secret_access_key"] = Secret,
+            });
+            Aws.SetConfigValues(_profile, new Dictionary<string, string> { ["region"] = _region.Text.Trim() });
+            Log.Write($"Saved access keys for profile {_profile}");
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+        catch (Exception ex) { Error.Text = "Couldn't save the profile: " + ex.Message; }
+    }
+}
+
+/// <summary>The code from an MFA device, for a profile whose role needs one (role_arn + mfa_serial).</summary>
+internal sealed class MfaCodeForm : ProfileFormBase
+{
+    private readonly TextBox _code = new() { Width = 140, MaxLength = 6 };
+
+    public string Code => _code.Text.Trim();
+
+    public MfaCodeForm(string profile, string serial) : base($"MFA code for {profile}")
+    {
+        var ok = OkButton("Continue");
+        ok.Click += (_, _) =>
+        {
+            if (!Regex.IsMatch(Code, @"^\d{6}$")) { Error.Text = "The code is 6 digits."; return; }
+            DialogResult = DialogResult.OK;
+            Close();
+        };
+        string device = serial.Contains('/') ? serial[(serial.LastIndexOf('/') + 1)..] : serial;
+        Body.Controls.AddRange(new Control[]
+        {
+            new Label { Text = $"The profile {profile} uses a role that needs a code from your MFA device ({device}).",
+                        AutoSize = true, MaximumSize = new Size(FieldWidth, 0), Margin = new Padding(0, 0, 0, 6) },
+            _code,
+            Note("Switchboard keeps the role's access until it runs out (usually an hour), then asks again."),
+            Error,
+            Buttons(ok, CancelButtonFor()),
+        });
+        TopMost = true;   // it can be asked for from the tray or while another window is in front
+        Theme.Apply(this, Theme.Current.IsDark);
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        Activate();
+        _code.Focus();
+    }
+}

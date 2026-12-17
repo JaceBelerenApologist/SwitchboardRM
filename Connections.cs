@@ -23,6 +23,8 @@ internal sealed class SavedConnection
     public string Group { get; set; } = "";
     /// <summary>Optional free text: what the machine is, who owns it, notes ...</summary>
     public string Description { get; set; } = "";
+    /// <summary>SSH: the key file for this connection (3.35.0). Empty = as Settings > Terminal &amp; SSH says.</summary>
+    public string KeyFile { get; set; } = "";
 
     public bool IsSsh => string.Equals(Protocol, "SSH", StringComparison.OrdinalIgnoreCase);
     public bool IsVnc => string.Equals(Protocol, "VNC", StringComparison.OrdinalIgnoreCase);
@@ -138,6 +140,8 @@ internal sealed class ConnectionForm : Form
     };
     private readonly TextBox _txtAddress = new() { Width = 340 };
     private readonly TextBox _txtUser = new() { Width = 340 };
+    private readonly Label _lblKey = new() { Text = "SSH key", AutoSize = true, Margin = new Padding(0, 8, 0, 3) };
+    private readonly SshKeyCombo _key;
     private readonly TextBox _txtPass = new() { Width = 340, UseSystemPasswordChar = true };
     private readonly Label _lblError = new() { AutoSize = true, Tag = "accent", Margin = new Padding(0, 8, 0, 0) };
     private readonly string _defaultUser;
@@ -160,6 +164,7 @@ internal sealed class ConnectionForm : Form
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
 
+        _key = new SshKeyCombo(instanceConnect: false, editing?.KeyFile) { Width = 340 };
         _cboProtocol.Items.AddRange(new object[] { "Remote Desktop (RDP)", "SSH terminal", "VNC (screen sharing)" });
         _cboProtocol.SelectedIndex = editing is { IsSsh: true } ? 1 : editing is { IsVnc: true } ? 2 : 0;
         _cboProtocol.SelectedIndexChanged += (_, _) => UpdateProtocol();
@@ -205,6 +210,7 @@ internal sealed class ConnectionForm : Form
             _lblPass, _txtPass,
             _lblPassNote,
             _lblSshNote,
+            _lblKey, _key,
         });
         if (adHoc)
         {
@@ -257,6 +263,7 @@ internal sealed class ConnectionForm : Form
         // SSH asks in the terminal, and VNC asks in its tab (and can save it there): neither takes a password here
         _lblPass.Visible = _txtPass.Visible = _lblPassNote.Visible = !Ssh && !Vnc;
         _lblSshNote.Visible = Ssh || Vnc;
+        _lblKey.Visible = _key.Visible = Ssh;
         _lblSshNote.Text = Vnc
             ? "VNC asks for its password when it connects, and can save it in Windows Credential Manager. The user name is only for servers that ask for one."
             : _sshNote;
@@ -295,6 +302,7 @@ internal sealed class ConnectionForm : Form
             User = _txtUser.Text.Trim(),
             Group = _txtGroup.Text.Trim(),
             Description = _txtDescription.Text.Trim(),
+            KeyFile = Ssh ? _key.Choice : "",
         };
         DialogResult = DialogResult.OK;
         Close();

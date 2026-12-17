@@ -367,12 +367,14 @@ internal static class Theme
                 lv.BackColor = p.Surface;
                 lv.ForeColor = p.Text;
                 StyleScrollbars(lv);
+                if (lv is not ThemedListView) PaintHeader(lv);   // ThemedListView paints its own
                 lv.Invalidate();
                 return;
             case TextBox tb:
                 tb.BackColor = p.Surface;
                 tb.ForeColor = p.Text;
                 tb.BorderStyle = p.IsDark ? BorderStyle.FixedSingle : BorderStyle.Fixed3D;
+                if (tb.Multiline) StyleScrollbars(tb);
                 return;
             case Button b:
                 bool primary = (b.Tag as string) == "primary";
@@ -451,6 +453,10 @@ internal static class Theme
             default:
                 c.BackColor = p.Back;
                 c.ForeColor = p.Text;
+                // panels that scroll (settings pages, the Server window, the New server wizard): their scroll bars are
+                // Windows' own, light unless the window gets the dark theme
+                // (only those that scroll: tab pages and the like are left alone, so switching tabs costs nothing)
+                if (c is ScrollableControl { AutoScroll: true } and not Form) StyleScrollbars(c);
                 break;
         }
         foreach (Control child in c.Controls) ApplyTo(child, renderer);
@@ -504,7 +510,14 @@ internal static class Theme
     /// </summary>
     private static void NativeDarkStyle(Control c, string dark, string light)
     {
-        if (c.IsHandleCreated) { try { SetWindowTheme(c.Handle, Current.IsDark ? dark : light, null); } catch { } return; }
+        if (c.IsHandleCreated)
+        {
+            AllowDark(c.Handle);
+            try { SetWindowTheme(c.Handle, Current.IsDark ? dark : light, null); } catch { }
+            if (c is ComboBox) StyleDropDownList(c);
+            else RedrawFrame(c.Handle);
+            return;
+        }
         // one shared handler, removed first, so applying the theme again before the window exists doesn't stack them
         c.HandleCreated -= StyleWhenCreated;
         c.HandleCreated += StyleWhenCreated;
@@ -515,14 +528,129 @@ internal static class Theme
         var c = (Control)sender;
         c.HandleCreated -= StyleWhenCreated;
         bool combo = c is ComboBox;
+        AllowDark(c.Handle);
         try { SetWindowTheme(c.Handle, Current.IsDark ? (combo ? "DarkMode_CFD" : "DarkMode_Explorer") : "Explorer", null); } catch { }
+        if (combo) { StyleDropDownList(c); return; }
+        // set while the window is being created, the scroll bars ignore it (confirmed on Windows 11; text boxes until
+        // they're on screen): again once the creation has finished and each time it's shown, then the frame (where the
+        // scroll bars are) repainted
+        c.BeginInvoke(() => RestyleScrollbars(c, EventArgs.Empty));
+        c.VisibleChanged -= RestyleScrollbars;
+        c.VisibleChanged += RestyleScrollbars;
+    }
+
+    private static void RestyleScrollbars(object sender, EventArgs e)
+    {
+        var c = (Control)sender;
+        if (c.IsDisposed || !c.IsHandleCreated || !c.Visible) return;
+        AllowDark(c.Handle);
+        try { SetWindowTheme(c.Handle, Current.IsDark ? "DarkMode_Explorer" : "Explorer", null); } catch { }
+        RedrawFrame(c.Handle);
+    }
+
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] private static extern bool RedrawWindow(IntPtr hwnd, IntPtr rect, IntPtr region, uint flags);
+
+    /// <summary>Repaint a window's frame (its own scroll bars are drawn there), which a theme change alone doesn't.</summary>
+    private static void RedrawFrame(IntPtr hwnd)
+    {
+        try
+        {
+            // SWP_NOSIZE | NOMOVE | NOZORDER | NOACTIVATE | FRAMECHANGED; RDW_INVALIDATE | FRAME | NOCHILDREN
+            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020);
+            RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, 0x0001 | 0x0400 | 0x0040);
+        }
+        catch { }
+    }
+
+    // ---- Windows' dark mode for the app's own windows. A window's own scroll bars (panels, text boxes) only follow
+    // DarkMode_Explorer once the app and that window opt in to dark mode. The functions are uxtheme exports without
+    // names (by ordinal, Windows 10 1903 and later), used the same way by Notepad++ and others; on Windows without them
+    // the scroll bars simply stay light.
+    [DllImport("uxtheme.dll", EntryPoint = "#135")] private static extern int SetPreferredAppMode(int mode);   // 2 = dark, 3 = light
+    [DllImport("uxtheme.dll", EntryPoint = "#133")] private static extern bool AllowDarkModeForWindow(IntPtr hwnd, bool allow);
+    [DllImport("uxtheme.dll", EntryPoint = "#104")] private static extern void RefreshImmersiveColorPolicyState();
+    private static bool _darkApiMissing;
+    private static int _appMode;
+
+    private static void AllowDark(IntPtr hwnd)
+    {
+        if (_darkApiMissing) return;
+        try
+        {
+            int mode = Current.IsDark ? 2 : 3;
+            if (_appMode != mode)
+            {
+                SetPreferredAppMode(mode);
+                RefreshImmersiveColorPolicyState();
+                _appMode = mode;
+            }
+            AllowDarkModeForWindow(hwnd, Current.IsDark);
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException)
+        {
+            _darkApiMissing = true;
+            Log.Write("Dark scroll bars aren't available on this Windows: " + ex.Message);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct COMBOBOXINFO
+    {
+        public int cbSize;
+        public RECT rcItem, rcButton;
+        public int stateButton;
+        public IntPtr hwndCombo, hwndItem, hwndList;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")] private static extern bool GetComboBoxInfo(IntPtr hwnd, ref COMBOBOXINFO info);
+
+    /// <summary>A drop-down's list is a window of its own: without this its scroll bar stays light in dark mode.</summary>
+    private static void StyleDropDownList(Control combo)
+    {
+        try
+        {
+            var info = new COMBOBOXINFO { cbSize = Marshal.SizeOf<COMBOBOXINFO>() };
+            if (GetComboBoxInfo(combo.Handle, ref info) && info.hwndList != IntPtr.Zero)
+            {
+                AllowDark(info.hwndList);
+                SetWindowTheme(info.hwndList, Current.IsDark ? "DarkMode_Explorer" : "Explorer", null);
+            }
+        }
+        catch { }
     }
 
     /// <summary>Dark (or normal) scrollbars on a list. Uses the theme Windows Explorer uses.</summary>
-    public static void StyleScrollbars(Control c)
+    /// <remarks>
+    /// Now, or once the control's window exists: windows apply the theme in their constructors, before that, and this
+    /// used to do nothing then, so most lists, panels and text boxes kept light scroll bars.
+    /// </remarks>
+    public static void StyleScrollbars(Control c) => NativeDarkStyle(c, "DarkMode_Explorer", "Explorer");
+
+    // ---- plain ListView headers: painted like ThemedListView's (the native header ignores colours, and owner-drawing
+    // it through WinForms fails with fonts-folder fonts, lesson 32)
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ListView, ThemedListView.HeaderPainter> Headers = new();
+
+    private static void PaintHeader(ListView lv)
     {
-        if (!c.IsHandleCreated) return;
-        try { SetWindowTheme(c.Handle, Current.IsDark ? "DarkMode_Explorer" : "Explorer", null); } catch { }
+        if (lv.IsHandleCreated) AttachHeader(lv, EventArgs.Empty);
+        else { lv.HandleCreated -= AttachHeader; lv.HandleCreated += AttachHeader; }
+    }
+
+    private static void AttachHeader(object sender, EventArgs e)
+    {
+        var lv = (ListView)sender;
+        lv.HandleCreated -= AttachHeader;
+        lv.HandleCreated += AttachHeader;   // a recreated window (some property changes do that) gets a new header
+        if (Headers.TryGetValue(lv, out var old)) { old.ReleaseHandle(); Headers.Remove(lv); }
+        var header = ListNative.SendMessage(lv.Handle, ListNative.LVM_GETHEADER, IntPtr.Zero, IntPtr.Zero);
+        if (header == IntPtr.Zero) return;
+        var painter = new ThemedListView.HeaderPainter(lv, header);
+        Headers.Add(lv, painter);
+        lv.HandleDestroyed += (_, _) => painter.ReleaseHandle();
+        painter.Repaint();
     }
 
     /// <summary>Dark title bar (Windows 10 2004+ / 11) and a purple window border (Windows 11).</summary>
@@ -532,6 +660,47 @@ internal static class Theme
     /// An eye button inside the right edge of a password box: click to show the password (to check for typos) and again
     /// to hide it. The text keeps clear of the button, and the button follows the box's colours.
     /// </summary>
+    /// <summary>
+    /// A small icon button inside the right edge of a text box (e.g. the password generator's "new password" arrow):
+    /// muted, accent on hover, kept clear of the text and of the box's border.
+    /// </summary>
+    public static Label AddBoxButton(TextBox box, string glyph, string tip, Action click)
+    {
+        var button = new Label
+        {
+            Text = glyph, Font = new Font(Icons.Font.FontFamily, 11F),
+            Width = box.LogicalToDeviceUnits(26), TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand,
+            BackColor = box.BackColor, ForeColor = Current.Muted, UseMnemonic = false,
+        };
+        new ToolTip().SetToolTip(button, tip);
+        bool hover = false;
+        Color Fore() => hover ? Current.AccentFore : Current.Muted;
+        button.Click += (_, _) => click();
+        button.MouseEnter += (_, _) => { hover = true; button.ForeColor = Fore(); };
+        button.MouseLeave += (_, _) => { hover = false; button.ForeColor = Fore(); };
+        // the theme recolours labels for the window: keep this one the box's colours
+        box.BackColorChanged += (_, _) => button.BackColor = box.BackColor;
+        button.BackColorChanged += (_, _) => { if (button.BackColor != box.BackColor) button.BackColor = box.BackColor; };
+        button.ForeColorChanged += (_, _) => { if (button.ForeColor != Fore()) button.ForeColor = Fore(); };
+        box.Controls.Add(button);
+        void Place()
+        {
+            int inset = box.LogicalToDeviceUnits(2);
+            var area = box.ClientSize;
+            button.Bounds = new Rectangle(area.Width - button.Width - inset, inset, button.Width, Math.Max(1, area.Height - inset * 2));
+        }
+        void Margin()
+        {
+            if (box.IsHandleCreated)
+                SendMessage(box.Handle, EM_SETMARGINS, (IntPtr)EC_RIGHTMARGIN, (IntPtr)((button.Width + box.LogicalToDeviceUnits(4)) << 16));
+        }
+        box.ClientSizeChanged += (_, _) => Place();
+        box.HandleCreated += (_, _) => { Place(); Margin(); };
+        Place();
+        Margin();
+        return button;
+    }
+
     public static void AddPasswordReveal(TextBox box)
     {
         if (box.Controls.OfType<Label>().Any(l => Equals(l.Tag, "reveal"))) return;
@@ -901,12 +1070,27 @@ internal sealed class ThemedListView : ListView
     public bool HasVerticalBar => IsHandleCreated &&
         ((long)ListNative.GetWindowLongPtr(Handle, ListNative.GWL_STYLE) & ListNative.WS_VSCROLL) != 0;
 
-    public bool GetVerticalScroll(out int min, out int max, out int page, out int pos)
+    public bool HasHorizontalBar => IsHandleCreated &&
+        ((long)ListNative.GetWindowLongPtr(Handle, ListNative.GWL_STYLE) & ListNative.WS_HSCROLL) != 0;
+
+    public bool GetVerticalScroll(out int min, out int max, out int page, out int pos) =>
+        GetScroll(ListNative.SB_VERT, out min, out max, out page, out pos);
+
+    /// <summary>The horizontal position, in pixels (a details view scrolls sideways by pixel).</summary>
+    public bool GetHorizontalScroll(out int min, out int max, out int page, out int pos) =>
+        GetScroll(ListNative.SB_HORZ, out min, out max, out page, out pos);
+
+    private bool GetScroll(int bar, out int min, out int max, out int page, out int pos)
     {
         var si = new ListNative.SCROLLINFO { cbSize = Marshal.SizeOf<ListNative.SCROLLINFO>(), fMask = ListNative.SIF_ALL };
-        bool ok = IsHandleCreated && ListNative.GetScrollInfo(Handle, ListNative.SB_VERT, ref si);
+        bool ok = IsHandleCreated && ListNative.GetScrollInfo(Handle, bar, ref si);
         (min, max, page, pos) = (si.nMin, si.nMax, si.nPage, si.nPos);
         return ok;
+    }
+
+    public void ScrollPixelsSideways(int dx)
+    {
+        if (dx != 0 && IsHandleCreated) ListNative.SendMessage(Handle, ListNative.LVM_SCROLL, (IntPtr)dx, IntPtr.Zero);
     }
 
     /// <summary>Bottom of the column headers, in this control's coordinates.</summary>
@@ -949,8 +1133,8 @@ internal sealed class ThemedListView : ListView
         // a change, the host would query again, and so on for ever, starving painting. Once per burst, and nothing
         // raised while the host is handling it counts.
         if (_notifying) return;
-        if (m.Msg is 0x0005 or 0x0083 or 0x0100 or 0x0115 or 0x020A
-                  or 0x1007 or 0x104D or 0x1008 or 0x1009 or 0x1013 or 0x1014 or 0x102F)
+        if (m.Msg is 0x0005 or 0x0083 or 0x0100 or 0x0114 or 0x0115 or 0x020A or 0x020E
+                  or 0x101E or 0x1007 or 0x104D or 0x1008 or 0x1009 or 0x1013 or 0x1014 or 0x102F)
         {
             if (_scrollPosted || ScrollChanged == null || !IsHandleCreated) return;
             _scrollPosted = true;
@@ -970,12 +1154,13 @@ internal sealed class ThemedListView : ListView
     /// fonts folder ("Only TrueType fonts are supported"); the error is swallowed and Windows draws a plain white header.
     /// Flat: the list's own background, muted names, the sort arrow, one line under the whole header, no dividers.
     /// </summary>
-    private sealed class HeaderPainter : NativeWindow
+    /// <summary>Paints a list's header (this list's, and plain ListViews' through Theme).</summary>
+    internal sealed class HeaderPainter : NativeWindow
     {
         private const int WM_PAINT = 0x000F, WM_ERASEBKGND = 0x0014, HDM_GETITEMCOUNT = 0x1200, HDM_GETITEMRECT = 0x1207;
-        private readonly ThemedListView _list;
+        private readonly ListView _list;
 
-        public HeaderPainter(ThemedListView list, IntPtr header)
+        public HeaderPainter(ListView list, IntPtr header)
         {
             _list = list;
             AssignHandle(header);
@@ -1018,8 +1203,9 @@ internal sealed class ThemedListView : ListView
                 var r = new ListNative.RECT();
                 if (ListNative.SendMessage(Handle, HDM_GETITEMRECT, (IntPtr)i, ref r) == IntPtr.Zero) continue;
                 var bounds = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
-                bool sorted = i == _list.SortColumn;
-                string text = _list.Columns[i].Text + (sorted ? (_list.SortDescending ? "  ▼" : "  ▲") : "");
+                var themed = _list as ThemedListView;
+                bool sorted = themed != null && i == themed.SortColumn;
+                string text = _list.Columns[i].Text + (sorted ? (themed.SortDescending ? "  ▼" : "  ▲") : "");
                 TextRenderer.DrawText(g, text, _list.Font, Rectangle.Inflate(bounds, -6, 0), sorted ? p.AccentFore : p.Muted, Flags);
             }
             using var pen = new Pen(p.Border);
@@ -1088,11 +1274,22 @@ internal sealed class ThemedTabControl : TabControl
     }
 
     /// <summary>
-    /// Remote tabs: a small badge before the name (AWS for servers reached through Session Manager; RDP or SSH for
-    /// saved connections). The page's Tag is BadgeTag(badge) and its text starts with BadgeRoom(badge).
+    /// Remote tabs: a small badge before the name. AWS = an AWS server through Session Manager over Remote Desktop;
+    /// "AWS-SSH" / "AWS-VNC" = the same over SSH / VNC, drawn as a split pill (AWS in orange, then the protocol in its
+    /// colour); RDP / SSH / VNC = saved (direct) connections; COM = serial console. The page's Tag is BadgeTag(badge)
+    /// and its text starts with BadgeRoom(badge).
     /// </summary>
     public const string BadgeTagPrefix = "badge:";
     public static string BadgeTag(string badge) => BadgeTagPrefix + badge;
+    public static string AwsBadge(string protocol) => protocol is "SSH" or "VNC" ? "AWS-" + protocol : "AWS";
+
+    /// <summary>The parts of a badge, each drawn as its own coloured segment: "AWS-SSH" is AWS + SSH.</summary>
+    private static string[] BadgeParts(string badge) =>
+        badge.StartsWith("AWS-", StringComparison.Ordinal) ? new[] { "AWS", badge[4..] } : new[] { badge };
+
+    /// <summary>A badge's width: each part's text plus its padding (padding = 10 px at 100%, scaled by px).</summary>
+    public static int BadgeWidth(string badge, Font font, Func<int, int> px) =>
+        BadgeParts(badge).Sum(part => TextRenderer.MeasureText(part, font, Size.Empty, TextFormatFlags.NoPadding).Width + px(10));
 
     // sizes follow the screen's scaling (per-monitor DPI): pixels at 100%, scaled to the screen the strip is on
     private int Px(int pixelsAt100) => (int)Math.Round(pixelsAt100 * DeviceDpi / 96.0);
@@ -1116,8 +1313,7 @@ internal sealed class ThemedTabControl : TabControl
         }
     }
 
-    private int BadgeWidth(string badge) =>
-        TextRenderer.MeasureText(badge, BadgeFont, Size.Empty, TextFormatFlags.NoPadding).Width + Px(10);
+    private int BadgeWidth(string badge) => BadgeWidth(badge, BadgeFont, Px);
 
     /// <summary>
     /// A badge pill (AWS / RDP / SSH / VNC) in its fixed colours, softened when not selected. Shared by the tab strips and
@@ -1125,34 +1321,53 @@ internal sealed class ThemedTabControl : TabControl
     /// </summary>
     public static void DrawBadge(Graphics g, string badge, Font font, Rectangle pill, bool selected, Palette p)
     {
-        // fixed colours: AWS in AWS's orange, RDP in indigo (#5B5EC5), SSH in magenta (#944792), VNC in teal
-        var (fill, fore) = badge switch
-        {
-            "AWS" => (Color.FromArgb(0xFF, 0x99, 0x00), Color.FromArgb(0x23, 0x2F, 0x3E)),
-            "RDP" => (Color.FromArgb(0x5B, 0x5E, 0xC5), Color.White),
-            "SSH" => (Color.FromArgb(0x94, 0x47, 0x92), Color.White),
-            "VNC" => (Color.FromArgb(0x14, 0xB8, 0xA6), Color.FromArgb(0x10, 0x2A, 0x27)),
-            // EC2 Serial Console: red, so it never looks like the same server's RDP/SSH tab (AWS orange)
-            "COM" => (Color.FromArgb(0xD1, 0x34, 0x38), Color.White),
-            _ => (p.Accent, p.AccentText),
-        };
-        if (!selected) { fill = Blend(fill, p.Back, 0.35); fore = Blend(fore, fill, 0.15); }
+        var parts = BadgeParts(badge);
         var oldMode = g.SmoothingMode;
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        using (var path = new System.Drawing.Drawing2D.GraphicsPath())
-        using (var brush = new SolidBrush(fill))
+        // a split pill (AWS-SSH): the parts share the width in proportion to their text, each in its own colour,
+        // clipped to one rounded outline so only the outer corners are round
+        using var outline = PillPath(pill, 8);
+        var oldClip = g.Clip;
+        g.SetClip(outline, System.Drawing.Drawing2D.CombineMode.Intersect);
+        int[] text = parts.Select(part => TextRenderer.MeasureText(part, font, Size.Empty, TextFormatFlags.NoPadding).Width).ToArray();
+        int pad = Math.Max(0, (pill.Width - text.Sum()) / parts.Length);
+        int x = pill.Left;
+        for (int i = 0; i < parts.Length; i++)
         {
-            int d = 8;   // corner diameter
-            path.AddArc(pill.Left, pill.Top, d, d, 180, 90);
-            path.AddArc(pill.Right - d, pill.Top, d, d, 270, 90);
-            path.AddArc(pill.Right - d, pill.Bottom - d, d, d, 0, 90);
-            path.AddArc(pill.Left, pill.Bottom - d, d, d, 90, 90);
-            path.CloseFigure();
-            g.FillPath(brush, path);
+            int w = i == parts.Length - 1 ? pill.Right - x : text[i] + pad;
+            var part = new Rectangle(x, pill.Top, w, pill.Height);
+            var (fill, fore) = BadgeColors(parts[i]);
+            if (!selected) { fill = Blend(fill, p.Back, 0.35); fore = Blend(fore, fill, 0.15); }
+            using (var brush = new SolidBrush(fill)) g.FillRectangle(brush, part);
+            TextRenderer.DrawText(g, parts[i], font, part, fore,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            x += w;
         }
+        g.Clip = oldClip;
         g.SmoothingMode = oldMode;
-        TextRenderer.DrawText(g, badge, font, pill, fore,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+    }
+
+    // fixed colours: AWS in AWS's orange, RDP in indigo (#5B5EC5), SSH in magenta (#944792), VNC in teal
+    private static (Color Fill, Color Fore) BadgeColors(string part) => part switch
+    {
+        "AWS" => (Color.FromArgb(0xFF, 0x99, 0x00), Color.FromArgb(0x23, 0x2F, 0x3E)),
+        "RDP" => (Color.FromArgb(0x5B, 0x5E, 0xC5), Color.White),
+        "SSH" => (Color.FromArgb(0x94, 0x47, 0x92), Color.White),
+        "VNC" => (Color.FromArgb(0x14, 0xB8, 0xA6), Color.FromArgb(0x10, 0x2A, 0x27)),
+        // EC2 Serial Console: red, so it never looks like the same server's RDP/SSH tab (AWS orange)
+        "COM" => (Color.FromArgb(0xD1, 0x34, 0x38), Color.White),
+        _ => (Theme.Current.Accent, Theme.Current.AccentText),
+    };
+
+    private static System.Drawing.Drawing2D.GraphicsPath PillPath(RectangleF r, float d)
+    {
+        var path = new System.Drawing.Drawing2D.GraphicsPath();
+        path.AddArc(r.Left, r.Top, d, d, 180, 90);
+        path.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+        path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        path.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 
     /// <summary>Spaces in front of a tab's text that leave room for its badge, measured in this strip's font.</summary>
@@ -1685,8 +1900,7 @@ internal sealed class ThemedTabControl : TabControl
             }
             else if (TabPages[i].Tag is string tag && tag.StartsWith(BadgeTagPrefix, StringComparison.Ordinal))
             {
-                // the badge in the room BadgeRoom made: AWS in AWS's orange, saved connections in the accent colour;
-                // softened on tabs that aren't selected
+                // the badge in the room BadgeRoom made; softened on tabs that aren't selected
                 string badge = tag[BadgeTagPrefix.Length..];
                 int w = BadgeWidth(badge);
                 var pill = new Rectangle(textRect.Left, textRect.Top + (textRect.Height - BadgeHeight) / 2 + 1, w, BadgeHeight);
