@@ -3,6 +3,38 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.32.3 (2026-12-17)
+
+- Updated the WebView2 component (the part Switchboard uses to host terminals, VNC, sign-in and claude.ai) to
+  1.0.4402.50, the release matching Edge 159. The browser engine itself is the WebView2 Runtime that Windows keeps up
+  to date with Edge, so security fixes reach it through Windows/Edge updates.
+- Fixed: closing Switchboard (or a Windows restart) before the tabs from last time had all reopened saved only the
+  ones open so far, so the rest were lost for good. This happened most easily when starting signed out: AWS tabs wait
+  for sign-in, and exiting before signing in dropped them all. Tabs not reopened yet are now saved too, with their
+  terminal output.
+- Fixed: on a Windows shutdown or restart, Switchboard closed every session and hid its window as soon as Windows
+  asked, and held the shutdown while it signed out, so Windows showed it as "preventing shutdown". If the shutdown
+  was then cancelled, the sessions were gone and Switchboard quit 30 seconds later. Now it only saves the layout and
+  tabs and lets Windows go ahead; AWS keys are removed at the next start (when "Sign out when Switchboard closes" is
+  on), as after a crash.
+- Fixed: tabs.json is now written safely (to a temporary file, then moved into place): a power cut or a forced end
+  during the save could leave it half-written, which lost every saved tab.
+- Fixed: a restored tab closed while it was reconnecting in the background came back a few seconds later as a new
+  tab, selected.
+- Fixed: tabs still reconnecting after a restore carried on after choosing Exit, and could open new connections or
+  show messages while Switchboard was closing.
+- Fixed: restoring a tab for a stopped or offline server asked "Start it and connect?" or showed "Can't connect", in
+  the middle of start-up, and answering No dropped the tab. It now waits as a placeholder saying why; Reconnect there
+  connects (or offers to start the server) as usual.
+- Fixed: starting Switchboard again while it was exiting brought the closing window back for a moment.
+- Fixed: after an update, the new copy waited only 20 seconds for the old one to finish closing; a slow close could
+  leave nothing running. It now waits up to 45 seconds.
+- Fixed: a restored tab for an AWS server that no longer exists kept a background check running every few seconds
+  for as long as Switchboard was open.
+- The What's new window scrolls smoothly now. It used to lay out and measure the whole changelog (every word of every
+  version) on each scroll step; it now lays it out once, draws only what's on screen, and glides with the mouse
+  wheel, touchpad and keys (Page Up/Down, Space, Home/End) instead of jumping.
+
 ## 3.32.2 (2026-12-16)
 
 - The copying of settings and saved passwords from AWS RDP Launcher (versions before 2.0) at every start is gone: it

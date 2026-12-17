@@ -187,8 +187,28 @@ internal sealed class NotesView : ScrollableControl
     private const TextFormatFlags Flags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding |
                                           TextFormatFlags.PreserveGraphicsTranslateTransform;
     private const TextFormatFlags MeasureFlags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
-    private static int W(string s, Font f) => TextRenderer.MeasureText(s, f, Size.Empty, MeasureFlags).Width;
-    private static int H(Font f) => TextRenderer.MeasureText("Ag", f, Size.Empty, MeasureFlags).Height;
+
+    // Measuring text is the slow part (a GDI call each time), and the same words come up again and again: each width
+    // is measured once. Layout used to measure every word of the whole changelog on every paint, scroll steps included.
+    private readonly Dictionary<(Font, string), int> _widths = new();
+    private readonly Dictionary<Font, int> _heights = new();
+    private int W(string s, Font f)
+    {
+        if (!_widths.TryGetValue((f, s), out int w)) _widths[(f, s)] = w = TextRenderer.MeasureText(s, f, Size.Empty, MeasureFlags).Width;
+        return w;
+    }
+    private int H(Font f)
+    {
+        if (!_heights.TryGetValue(f, out int h)) _heights[f] = h = TextRenderer.MeasureText("Ag", f, Size.Empty, MeasureFlags).Height;
+        return h;
+    }
+
+    /// <summary>One thing to draw, laid out once: its vertical extent (content coordinates) and how to draw it.</summary>
+    private readonly record struct Item(int Top, int Bottom, Action<Graphics, Palette> Draw);
+    private readonly List<Item> _items = new();
+    private int _laidOutWidth = -1;
+    private Palette _laidOutPalette;
+    private int _contentHeight;
 
     protected override void OnResize(EventArgs e)
     {
@@ -202,19 +222,40 @@ internal sealed class NotesView : ScrollableControl
         UpdateScroll();
     }
 
+    /// <summary>Lay out again only when the width changes (or the theme: colours and fonts).</summary>
     private void UpdateScroll()
     {
         if (!IsHandleCreated || ClientSize.Width <= 0) return;
-        int height = Arrange(null);
-        AutoScrollMinSize = new Size(0, height);
+        if (ClientSize.Width == _laidOutWidth && ReferenceEquals(_laidOutPalette, Theme.Current)) return;
+        _laidOutWidth = ClientSize.Width;
+        _laidOutPalette = Theme.Current;
+        _contentHeight = Arrange();
+        AutoScrollMinSize = new Size(0, _contentHeight);
+        _target = Math.Clamp(_target, 0, MaxScroll);
         Invalidate();
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        e.Graphics.Clear(Theme.Current.Back);
-        e.Graphics.TranslateTransform(AutoScrollPosition.X, AutoScrollPosition.Y);
-        Arrange(e.Graphics);
+        if (!ReferenceEquals(_laidOutPalette, Theme.Current)) { _laidOutWidth = -1; UpdateScroll(); }
+        var p = Theme.Current;
+        e.Graphics.Clear(p.Back);
+        int offset = -AutoScrollPosition.Y;
+        e.Graphics.TranslateTransform(0, -offset);
+        // only what's in the area being painted (items are in top-to-bottom order: skip to the first one that shows)
+        int top = e.ClipRectangle.Top + offset, bottom = e.ClipRectangle.Bottom + offset;
+        int i = FirstBelow(top);
+        for (; i < _items.Count && _items[i].Top <= bottom; i++)
+            if (_items[i].Bottom >= top) _items[i].Draw(e.Graphics, p);
+    }
+
+    /// <summary>Index of the first item that could reach y (items' tops are in order; a few lines back covers tall ones).</summary>
+    private int FirstBelow(int y)
+    {
+        int lo = 0, hi = _items.Count;
+        while (lo < hi) { int mid = (lo + hi) / 2; if (_items[mid].Top < y) lo = mid + 1; else hi = mid; }
+        while (lo > 0 && _items[lo - 1].Bottom >= y) lo--;
+        return Math.Max(0, lo - 1);
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -223,41 +264,90 @@ internal sealed class NotesView : ScrollableControl
         Focus();
     }
 
-    // scrolling only repaints the newly shown strip by default; repaint everything so nothing is left behind
+    // ---------------------------------------------------------------- smooth scrolling
+
+    private int _target;   // where scrolling is heading (pixels from the top)
+    private System.Windows.Forms.Timer _anim;
+    private int MaxScroll => Math.Max(0, _contentHeight - ClientSize.Height);
+    private int Current => -AutoScrollPosition.Y;
+
+    /// <summary>Glide to a position: a few frames easing out, instead of jumping there.</summary>
+    private void ScrollTo(int y)
+    {
+        _target = Math.Clamp(y, 0, MaxScroll);
+        if (_anim == null)
+        {
+            _anim = new System.Windows.Forms.Timer { Interval = 12 };
+            _anim.Tick += (_, _) => StepScroll();
+        }
+        if (!_anim.Enabled) { _anim.Start(); StepScroll(); }
+    }
+
+    private void StepScroll()
+    {
+        int now = Current, left = _target - now;
+        if (Math.Abs(left) <= 1) { SetScroll(_target); _anim.Stop(); return; }
+        // a third of the way each frame: quick to start, settling gently
+        int step = left / 3;
+        if (step == 0) step = Math.Sign(left);
+        SetScroll(now + step);
+    }
+
+    private void SetScroll(int y)
+    {
+        AutoScrollPosition = new Point(0, y);
+        Invalidate();
+        Update();   // draw this frame now, so the motion stays even
+    }
+
+    // the scroll bar itself (dragging, clicking the track or arrows): follow it at once
     protected override void OnScroll(ScrollEventArgs se)
     {
         base.OnScroll(se);
+        _anim?.Stop();
+        _target = Current;
         Invalidate();
     }
 
     protected override void OnMouseWheel(MouseEventArgs e)
     {
-        base.OnMouseWheel(e);
-        Invalidate();
+        // not base: it jumps a fixed amount at once. In proportion to the wheel's movement (touchpads send small
+        // amounts many times), with Windows' "lines to scroll" setting; adds up while a glide is still under way
+        int lines = SystemInformation.MouseWheelScrollLines;
+        int perNotch = lines < 0 ? ClientSize.Height - LineHeight : Math.Max(1, lines) * LineHeight;
+        int from = _anim?.Enabled == true ? _target : Current;
+        ScrollTo(from - e.Delta * perNotch / 120);
+        if (e is HandledMouseEventArgs h) h.Handled = true;
     }
 
+    private int LineHeight => H(_body ?? Font) + LogicalToDeviceUnits(4);
+
     protected override bool IsInputKey(Keys keyData) =>
-        keyData is Keys.Up or Keys.Down or Keys.PageUp or Keys.PageDown or Keys.Home or Keys.End || base.IsInputKey(keyData);
+        keyData is Keys.Up or Keys.Down or Keys.PageUp or Keys.PageDown or Keys.Home or Keys.End or Keys.Space || base.IsInputKey(keyData);
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
-        int line = H(_body ?? Font) * 2, page = ClientSize.Height - line;
-        int y = -AutoScrollPosition.Y;
-        y = e.KeyCode switch
+        int line = LineHeight * 2, page = ClientSize.Height - LineHeight * 2;
+        int from = _anim?.Enabled == true ? _target : Current;
+        int? to = e.KeyCode switch
         {
-            Keys.Up => y - line, Keys.Down => y + line, Keys.PageUp => y - page, Keys.PageDown => y + page,
-            Keys.Home => 0, Keys.End => AutoScrollMinSize.Height, _ => y,
+            Keys.Up => from - line, Keys.Down => from + line,
+            Keys.PageUp => from - page, Keys.PageDown or Keys.Space => from + page,
+            Keys.Home => 0, Keys.End => MaxScroll, _ => null,
         };
-        AutoScrollPosition = new Point(0, Math.Max(0, y));
-        Invalidate();
+        if (to is int y) { ScrollTo(y); e.Handled = true; }
     }
 
-    /// <summary>Lays everything out top to bottom at the current width; draws it when g is given. Returns the height.</summary>
-    private int Arrange(Graphics g)
+    // ---------------------------------------------------------------- layout (once per width)
+
+    private void Add(int top, int height, Action<Graphics, Palette> draw) => _items.Add(new Item(top, top + height, draw));
+
+    /// <summary>Lays everything out top to bottom at the current width into _items. Returns the height.</summary>
+    private int Arrange()
     {
         EnsureFonts();
-        var p = Theme.Current;
+        _items.Clear();
         int pad = LogicalToDeviceUnits(24);
         int right = Math.Max(pad + LogicalToDeviceUnits(120), ClientSize.Width - pad - (VerticalScroll.Visible ? 0 : SystemInformation.VerticalScrollBarWidth));
         int y = LogicalToDeviceUnits(14);
@@ -271,26 +361,27 @@ internal sealed class NotesView : ScrollableControl
                 {
                     if (!firstVersion) y += LogicalToDeviceUnits(18);
                     firstVersion = false;
-                    DrawText(g, b.Text, _version, p.Text, pad, y);
+                    AddText(b.Text, _version, p => p.Text, pad, y);
                     if (b.Extra.Length > 0)
                     {
                         int dx = W(b.Text, _version) + LogicalToDeviceUnits(12);
                         int dy = H(_version) - H(_body) - LogicalToDeviceUnits(2);
-                        DrawText(g, b.Extra, _body, p.Muted, pad + dx, y + dy);
+                        AddText(b.Extra, _body, p => p.Muted, pad + dx, y + dy);
                     }
                     y += H(_version) + LogicalToDeviceUnits(6);
-                    if (g != null)
+                    int ry = y, mark = LogicalToDeviceUnits(36), gap = LogicalToDeviceUnits(40), thick = LogicalToDeviceUnits(3);
+                    Add(ry, thick + 1, (g, p) =>
                     {
                         using var accent = new SolidBrush(p.Accent);
-                        g.FillRectangle(accent, pad, y, LogicalToDeviceUnits(36), LogicalToDeviceUnits(3));
+                        g.FillRectangle(accent, pad, ry, mark, thick);
                         using var rule = new Pen(p.Border);
-                        g.DrawLine(rule, pad + LogicalToDeviceUnits(40), y + 1, right, y + 1);
-                    }
+                        g.DrawLine(rule, pad + gap, ry + 1, right, ry + 1);
+                    });
                     y += LogicalToDeviceUnits(14);
                     break;
                 }
                 case Kind.Paragraph:
-                    y = Flow(g, Runs(b.Text), pad, right, y, p.Text) + LogicalToDeviceUnits(8);
+                    y = Flow(Runs(b.Text), pad, right, y, p => p.Text) + LogicalToDeviceUnits(8);
                     break;
                 default:
                 {
@@ -298,15 +389,19 @@ internal sealed class NotesView : ScrollableControl
                     int textLeft = indent + LogicalToDeviceUnits(18);
                     int line = H(_body);
                     if (b.Kind == Kind.Number)
-                        DrawText(g, b.Extra + ".", _bold, p.AccentFore, indent, y);
-                    else if (g != null)
+                        AddText(b.Extra + ".", _bold, p => p.AccentFore, indent, y);
+                    else
                     {
-                        int d = LogicalToDeviceUnits(b.Level == 0 ? 6 : 5);
-                        var old = g.SmoothingMode;
-                        g.SmoothingMode = SmoothingMode.AntiAlias;
-                        using var dot = new SolidBrush(b.Level == 0 ? p.Accent : p.Muted);
-                        g.FillEllipse(dot, indent + LogicalToDeviceUnits(2), y + (line - d) / 2, d, d);
-                        g.SmoothingMode = old;
+                        int d = LogicalToDeviceUnits(b.Level == 0 ? 6 : 5), dx = indent + LogicalToDeviceUnits(2), dy = y + (line - d) / 2;
+                        bool top = b.Level == 0;
+                        Add(dy, d, (g, p) =>
+                        {
+                            var old = g.SmoothingMode;
+                            g.SmoothingMode = SmoothingMode.AntiAlias;
+                            using var dot = new SolidBrush(top ? p.Accent : p.Muted);
+                            g.FillEllipse(dot, dx, dy, d, d);
+                            g.SmoothingMode = old;
+                        });
                     }
                     string text = b.Text;
                     int start = textLeft;
@@ -314,9 +409,9 @@ internal sealed class NotesView : ScrollableControl
                     {
                         // "Fixed:" as a small tag
                         text = text["Fixed:".Length..].TrimStart();
-                        start = DrawTag(g, "FIXED", p.Good, textLeft, y, line) + LogicalToDeviceUnits(8);
+                        start = AddTag("FIXED", textLeft, y, line) + LogicalToDeviceUnits(8);
                     }
-                    y = Flow(g, Runs(text), textLeft, right, y, p.Text, start) + LogicalToDeviceUnits(b.Level == 0 ? 7 : 4);
+                    y = Flow(Runs(text), textLeft, right, y, p => p.Text, start) + LogicalToDeviceUnits(b.Level == 0 ? 7 : 4);
                     break;
                 }
             }
@@ -325,10 +420,11 @@ internal sealed class NotesView : ScrollableControl
     }
 
     /// <summary>Wrapped text in runs (normal, bold, code) from left to right; the first line can start further in.</summary>
-    private int Flow(Graphics g, List<(string Text, Style Style)> runs, int left, int right, int y, Color color, int firstX = -1)
+    private int Flow(List<(string Text, Style Style)> runs, int left, int right, int y, Func<Palette, Color> color, int firstX = -1)
     {
         int x = firstX >= 0 ? firstX : left;
         int line = H(_body) + LogicalToDeviceUnits(4);
+        int codePad = LogicalToDeviceUnits(8), codeInset = LogicalToDeviceUnits(4);
         foreach (var (text, style) in runs)
         {
             var font = style switch { Style.Bold => _bold, Style.Code => _code, _ => _body };
@@ -337,62 +433,66 @@ internal sealed class NotesView : ScrollableControl
             {
                 string w = word.Value;
                 int width = W(w.TrimEnd(), font), full = W(w, font);
-                if (style == Style.Code) { width += LogicalToDeviceUnits(8); full += LogicalToDeviceUnits(8); }
+                if (style == Style.Code) { width += codePad; full += codePad; }
                 if (x + width > right && x > left) { x = left; y += line; }
                 if (x == left && w.Trim().Length == 0) continue;   // no leading spaces on a new line
-                if (g != null)
+                int top = y + (H(_body) - H(font)) / 2;
+                if (style == Style.Code)
                 {
-                    int top = y + (H(_body) - H(font)) / 2;
-                    if (style == Style.Code)
+                    int bx = x, by = y, bw = width, bh = H(_body);
+                    string shown = w.TrimEnd();
+                    Add(by, bh, (g, p) =>
                     {
-                        using var bg = new SolidBrush(Theme.Current.Raised);
-                        g.FillRectangle(bg, x, y, width, H(_body));
-                        DrawText(g, w.TrimEnd(), font, Theme.Current.Text, x + LogicalToDeviceUnits(4), top);
-                    }
-                    else DrawText(g, w, font, color, x, top);
+                        using var bg = new SolidBrush(p.Raised);
+                        g.FillRectangle(bg, bx, by, bw, bh);
+                        DrawText(g, shown, font, p.Text, bx + codeInset, top);
+                    });
                 }
-                x += style == Style.Code ? width + (full - width > LogicalToDeviceUnits(8) ? W(" ", _body) : 0) : full;
+                else AddText(w, font, color, x, top);
+                x += style == Style.Code ? width + (full - width > codePad ? W(" ", _body) : 0) : full;
             }
         }
         return y + line;
     }
 
+    private void AddText(string text, Font font, Func<Palette, Color> color, int x, int y) =>
+        Add(y, H(font), (g, p) => DrawText(g, text, font, color(p), x, y));
+
     /// <summary>A small rounded tag (e.g. FIXED); returns where the text after it starts.</summary>
-    private int DrawTag(Graphics g, string label, Color fill, int x, int y, int lineHeight)
+    private int AddTag(string label, int x, int y, int lineHeight)
     {
         int w = W(label, _small) + LogicalToDeviceUnits(10), h = Math.Min(lineHeight, H(_small) + LogicalToDeviceUnits(4));
         var r = new Rectangle(x, y + (lineHeight - h) / 2, w, h);
-        if (g != null)
+        int d = LogicalToDeviceUnits(6);
+        Add(r.Top, r.Height, (g, p) =>
         {
             var old = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             using var path = new GraphicsPath();
-            int d = LogicalToDeviceUnits(6);
             path.AddArc(r.Left, r.Top, d, d, 180, 90);
             path.AddArc(r.Right - d, r.Top, d, d, 270, 90);
             path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
             path.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
             path.CloseFigure();
-            using var brush = new SolidBrush(fill);
+            using var brush = new SolidBrush(p.Good);
             g.FillPath(brush, path);
             g.SmoothingMode = old;
-            TextRenderer.DrawText(g, label, _small, r, ColorMath.TextOn(fill),
+            TextRenderer.DrawText(g, label, _small, r, ColorMath.TextOn(p.Good),
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
                 TextFormatFlags.PreserveGraphicsTranslateTransform);
-        }
+        });
         return x + w;
     }
 
     private static void DrawText(Graphics g, string text, Font font, Color color, int x, int y)
     {
-        if (g == null) return;
         TextRenderer.DrawText(g, text, font, new Point(x, y), color, Flags);
         if (Theme.IsFauxBold(font)) TextRenderer.DrawText(g, text, font, new Point(x + 1, y), color, Flags);   // a font without a bold
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _body?.Dispose(); _bold?.Dispose(); _code?.Dispose(); _version?.Dispose(); _small?.Dispose(); }
+        if (disposing) { _anim?.Dispose(); _body?.Dispose(); _bold?.Dispose(); _code?.Dispose(); _version?.Dispose(); _small?.Dispose(); }
         base.Dispose(disposing);
     }
 }

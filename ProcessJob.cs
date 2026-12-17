@@ -123,9 +123,16 @@ internal static class RunMarker
         return crashed;
     }
 
+    /// <summary>
+    /// Leave the marker for the next start, which then cleans up as after a crash (removes AWS keys left behind):
+    /// set when Windows shuts down, where there's no time for a proper sign-out.
+    /// </summary>
+    public static bool KeepForNextStart;
+
     /// <summary>A clean exit: remove the marker (if it's this run's).</summary>
     public static void End()
     {
+        if (KeepForNextStart) return;
         try
         {
             if (File.Exists(FilePath) && File.ReadAllText(FilePath).Trim() == Environment.ProcessId.ToString())

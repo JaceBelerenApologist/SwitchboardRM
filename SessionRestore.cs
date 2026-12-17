@@ -71,7 +71,12 @@ internal static class SessionRestore
                 }
             }
             Directory.CreateDirectory(AppSettings.Folder);
-            File.WriteAllText(StateFile, JsonSerializer.Serialize(tabs, new JsonSerializerOptions { WriteIndented = true }));
+            // via a temporary file + move: a power cut or Windows ending Switchboard mid-write used to leave a
+            // half-written tabs.json, which reads as nothing and loses every tab
+            string temp = StateFile + ".tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(tabs, new JsonSerializerOptions { WriteIndented = true }));
+            using (var f = new FileStream(temp, FileMode.Open, FileAccess.ReadWrite)) f.Flush(flushToDisk: true);
+            File.Move(temp, StateFile, overwrite: true);
             Log.Write($"Saved {tabs.Tabs.Count} tab(s) to reopen next time" + (scrollback?.Count > 0 ? $" ({scrollback.Count} with their output)" : ""));
         }
         catch (Exception ex) { Log.Write("Couldn't save the tabs: " + ex.Message); }

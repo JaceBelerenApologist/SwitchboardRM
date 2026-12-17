@@ -27,7 +27,9 @@ internal static class SingleInstance
         _mutex = new Mutex(true, MutexName, out bool first);
         if (first) return true;
         if (!afterUpdate) return false;
-        try { return _mutex.WaitOne(TimeSpan.FromSeconds(20)); }
+        // longer than the old copy can take to exit (its watchdog ends it after 30 s), so the update's relaunch
+        // doesn't give up on a slow exit and leave nothing running
+        try { return _mutex.WaitOne(TimeSpan.FromSeconds(45)); }
         catch (AbandonedMutexException) { return true; }   // the old copy ended without releasing it: ours now
     }
 

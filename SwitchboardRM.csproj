@@ -11,7 +11,7 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <!-- Version: bump this for each release (PATCH = fixes, MINOR = features, MAJOR = breaking changes)
          and add a section to CHANGELOG.md. Shown on Settings > About and in the .exe's Properties > Details. -->
-    <Version>3.32.2</Version>
+    <Version>3.32.3</Version>
     <Product>Switchboard Remote Manager</Product>
     <Copyright>© 2026 Nick Morrissey</Copyright>
     <Description>Switchboard Remote Manager</Description>
@@ -117,7 +117,7 @@
     <PackageReference Include="AWSSDK.SSO" Version="4.1.0.6" />
     <PackageReference Include="AWSSDK.SSOOIDC" Version="4.1.0.6" />
     <!-- the browser control that shows the SSH terminal (uses the WebView2 runtime built into Windows 10/11) -->
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
   </ItemGroup>
 
   <!-- The WebView2 package also adds its WPF control. This is a WinForms app, so drop it: it isn't used, and it

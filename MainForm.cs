@@ -238,6 +238,12 @@ internal sealed class MainForm : Form
     private static readonly TimeSpan ReconnectBatchPause = TimeSpan.FromSeconds(6);   // between those batches
     private readonly Dictionary<TabPage, TabState> _placeholders = new();
     private readonly List<TabState> _pendingRestore = new();   // AWS tabs waiting for sign-in and the server list
+    // Tabs from last time not open yet: the rest of a restore still working through its list, and the one it's on.
+    // Saved with the open tabs, so closing (or a Windows restart) part-way through a restore doesn't lose them.
+    private readonly List<TabState> _toOpen = new();
+    private TabState _opening1;
+    private bool _restoreStarted;   // until the restore has read tabs.json, closing must not overwrite it
+    private bool _closing;          // exit under way: nothing new connects or reconnects
     private DateTime _restoredFrom = DateTime.Now;
     private bool _closeConfirmed, _tabsSaved;
 
@@ -978,13 +984,22 @@ internal sealed class MainForm : Form
     protected override async void OnFormClosing(FormClosingEventArgs e)
     {
         if (_closeReady) { base.OnFormClosing(e); return; }
-        bool shuttingDown = e.CloseReason is CloseReason.WindowsShutDown or CloseReason.TaskManagerClosing;
-        if (shuttingDown && !_closeConfirmed)
+        if (e.CloseReason is CloseReason.WindowsShutDown or CloseReason.TaskManagerClosing)
         {
-            // Windows is signing out or shutting down: asking "close them and exit?" would only hold things up until
-            // Windows ends the app, losing the layout and tabs. Save them and close.
-            _closeConfirmed = true;
-            Log.Write($"Closing for {e.CloseReason}: saving the layout and tabs without asking");
+            // Windows is signing out or shutting down (or Task Manager is ending it). Windows asks first and can still
+            // call it off (another app refusing, say), so this only saves: no questions, nothing closed, no refusing
+            // the close. The clean-up used to run here: it closed every session and hid the window even when the
+            // shutdown was then cancelled, and refusing the close while it signed out made Windows list Switchboard
+            // as "preventing shutdown". Helper programs end with Switchboard (job object); leftover AWS keys are
+            // removed at the next start, as after a crash.
+            Log.Write($"Closing for {e.CloseReason}: saving the layout and tabs");
+            SaveLayoutNow();
+            if (!_settings.RestoreTabs) SessionRestore.Forget();
+            else { var (tabs, _, kept) = CaptureTabs(); SessionRestore.Save(tabs, kept); }
+            SaveSettingsForClose();
+            if (_settings.SignOutOnClose && !_updating) RunMarker.KeepForNextStart = true;
+            base.OnFormClosing(e);
+            return;
         }
         SaveLayoutNow();
         // the close button: to the tray, or (until the user has chosen) ask. Never for Exit, an update, sign-out or shutdown.
@@ -1005,7 +1020,7 @@ internal sealed class MainForm : Form
             }
         }
         // open Server windows close first, each asking about its own unsaved changes; one kept open stops the exit
-        if (!shuttingDown && !_updating && _serverWindows.Count > 0 && !CloseServerWindows())
+        if (!_updating && _serverWindows.Count > 0 && !CloseServerWindows())
         {
             e.Cancel = true;
             _exitRequested = false;
@@ -1028,14 +1043,16 @@ internal sealed class MainForm : Form
 
         // remember the tabs for next time, before the sessions close; reading terminal output takes a moment, so then
         // the close pauses, saves, and starts again (without asking anything twice)
+        _closing = true;   // from here nothing new connects: what's open now is what's saved and closed
+        RunMarker.KeepForNextStart = false;   // a normal exit cleans up itself (a cancelled shutdown may have set it)
         if (!_tabsSaved)
         {
             _tabsSaved = true;
             if (!_settings.RestoreTabs) SessionRestore.Forget();
             else
             {
-                var (tabs, terminals) = CaptureTabs();
-                if (_settings.RestoreScrollback && terminals.Count > 0 && !shuttingDown)
+                var (tabs, terminals, kept) = CaptureTabs();
+                if (_settings.RestoreScrollback && terminals.Count > 0)
                 {
                     e.Cancel = true;
                     _exitRequested = true;
@@ -1048,19 +1065,15 @@ internal sealed class MainForm : Form
                         var read = term.ScrollbackAsync();
                         if (await Task.WhenAny(read, Task.Delay(left)) == read) output[index] = read.Result;
                     }
+                    foreach (var (index, text) in kept) output[index] = text;
                     SessionRestore.Save(tabs, output);
                     Close();
                     return;
                 }
-                SessionRestore.Save(tabs, null);
+                SessionRestore.Save(tabs, kept);
             }
         }
-        _settings.Profile = Profile;
-        _settings.WindowsOnly = _chkWin.Checked;
-        _settings.HideOffline = _chkOffline.Checked;
-        SaveColumnLayout();
-        _settings.ListWidth = _split.SplitterDistance; // kept even while the list is hidden
-        _settings.Save();
+        SaveSettingsForClose();
 
         _timer.Stop();
         _authTimer.Stop();
@@ -1120,6 +1133,16 @@ internal sealed class MainForm : Form
 
         _closeReady = true;
         Close();
+    }
+
+    private void SaveSettingsForClose()
+    {
+        _settings.Profile = Profile;
+        _settings.WindowsOnly = _chkWin.Checked;
+        _settings.HideOffline = _chkOffline.Checked;
+        SaveColumnLayout();
+        _settings.ListWidth = _split.SplitterDistance; // kept even while the list is hidden
+        _settings.Save();
     }
 
     private static int _exitWatchdog;
@@ -1461,6 +1484,7 @@ internal sealed class MainForm : Form
         // Connect as always opens its own tab (it's usually alongside a session as yourself)
         var existing = asUser != null ? null : _sessions.FirstOrDefault(s => s.Inst.Id == inst.Id && s.Kind == protocol && s.AsUser == null);
         if (existing != null) { ShowSession(existing); return; }
+        if (_closing) return;   // exiting: a restore or reconnect still on its way doesn't open anything now
         if (!_opening.Add(openingKey)) return;
 
         try
@@ -1531,6 +1555,7 @@ internal sealed class MainForm : Form
                     return;
                 }
             }
+            if (Abandoned(into)) { tunnel?.Dispose(); return; }
 
             var page = new TabPage(Badged(inst, Protocol.Rdp, asUser == null ? inst.Name : $"{inst.Name} ({asUser})"))
                 { BackColor = Theme.Current.Back, Tag = ThemedTabControl.BadgeTag(BadgeFor(inst, Protocol.Rdp)) };
@@ -2311,15 +2336,23 @@ internal sealed class MainForm : Form
     /// <summary>Switchboard was started again while this copy runs (one copy only): come to the front, from the tray too.</summary>
     private void OnActivateRequested()
     {
-        if (IsDisposed || !IsHandleCreated) return;   // still starting up: its window comes up by itself
-        BeginInvoke(() =>
+        // still starting up: its window comes up by itself. Exiting: don't bring the closing window back
+        if (IsDisposed || !IsHandleCreated || _closing) return;
+        try
         {
-            if (!Visible) RestoreFromTray();
-            else if (WindowState == FormWindowState.Minimized) WindowState = _restoreState;
-            Activate();
-            BringToFront();
-            Log.Write("Single copy: started again, brought this window to the front");
-        });
+            BeginInvoke(BringForwardForSecondStart);
+        }
+        catch (Exception ex) { Log.Write("Single copy: couldn't bring the window forward: " + ex.Message); }   // closed meanwhile
+    }
+
+    private void BringForwardForSecondStart()
+    {
+        if (_closing || IsDisposed) return;
+        if (!Visible) RestoreFromTray();
+        else if (WindowState == FormWindowState.Minimized) WindowState = _restoreState;
+        Activate();
+        BringToFront();
+        Log.Write("Single copy: started again, brought this window to the front");
     }
 
     /// <summary>Exit (tray menu or File): really close, with the usual questions about open sessions.</summary>
@@ -2541,6 +2574,7 @@ internal sealed class MainForm : Form
                 return;
             }
         }
+        if (Abandoned(into)) { tunnel?.Dispose(); return; }
         var page = new TabPage(Badged(inst, Protocol.Vnc, inst.Name + ProtocolSuffix(inst, Protocol.Vnc)))
             { BackColor = Theme.Current.Back, Tag = ThemedTabControl.BadgeTag(BadgeFor(inst, Protocol.Vnc)) };
         var host = new VncHost { Dock = DockStyle.Fill };
@@ -2619,10 +2653,11 @@ internal sealed class MainForm : Form
     // ---------------------------------------------------------------- restoring tabs
 
     /// <summary>The open tabs, in order (main tabs, then docked), and the terminals among them (by index in Tabs).</summary>
-    private (SavedTabs Tabs, List<(int Index, TerminalHost Term)> Terminals) CaptureTabs()
+    private (SavedTabs Tabs, List<(int Index, TerminalHost Term)> Terminals, Dictionary<int, string> Kept) CaptureTabs()
     {
         var saved = new SavedTabs();
         var terminals = new List<(int, TerminalHost)>();
+        var kept = new Dictionary<int, string>();   // output of tabs not reopened yet, carried over from last time
         foreach (var page in _tabs.TabPages.Cast<TabPage>().Concat(_dockTabs.TabPages.Cast<TabPage>()))
         {
             if (_placeholders.TryGetValue(page, out var waiting))
@@ -2654,8 +2689,34 @@ internal sealed class MainForm : Form
             if (s.Term != null) terminals.Add((saved.Tabs.Count, s.Term));
             saved.Tabs.Add(tab);
         }
-        return (saved, terminals);
+        // tabs from last time that haven't opened yet: closing part-way through a restore (or before signing in, with
+        // AWS tabs waiting) used to save without them, and they were gone for good
+        var notYet = new List<TabState>();
+        if (_restoreStarted)
+        {
+            // the one being opened right now, unless its session already exists (then it's saved above)
+            if (_opening1 != null && !saved.Tabs.Any(t => SameTab(t, _opening1))) notYet.Add(_opening1);
+            notYet.AddRange(_toOpen);
+            notYet.AddRange(_pendingRestore);
+        }
+        else if (_settings.RestoreTabs && SessionRestore.Load() is { } before)
+            notYet.AddRange(before.Tabs);   // closed before the restore even started (the start-up sign-in, say)
+        foreach (var t in notYet)
+        {
+            // a copy: Save sets its output file; its output from last time is carried over (Save clears the folder)
+            var copy = System.Text.Json.JsonSerializer.Deserialize<TabState>(System.Text.Json.JsonSerializer.Serialize(t));
+            if (_settings.RestoreScrollback && SessionRestore.ReadScrollback(t) is { Length: > 0 } text)
+                kept[saved.Tabs.Count] = text;
+            copy.ScrollbackFile = "";
+            saved.Tabs.Add(copy);
+        }
+        return (saved, terminals, kept);
     }
+
+    /// <summary>The same tab to reopen (to avoid saving one twice while it's being opened).</summary>
+    private static bool SameTab(TabState a, TabState b) =>
+        a.Kind == b.Kind && a.ShellId == b.ShellId && a.InstanceId == b.InstanceId && a.SavedId == b.SavedId && a.AsUser == b.AsUser &&
+        (a.Kind != "shell" || (a.Folder == b.Folder && a.ClaudeSession == b.ClaudeSession));
 
     /// <summary>What to save to reopen a session next time; null for one that isn't reopened (the Claude Code installer).</summary>
     private static TabState DescribeTab(Session s)
@@ -2687,7 +2748,8 @@ internal sealed class MainForm : Form
     /// </summary>
     public async Task RestoreTabsAsync()
     {
-        if (!_settings.RestoreTabs) return;
+        _restoreStarted = true;
+        if (!_settings.RestoreTabs || _closing) return;
         var saved = SessionRestore.Load();
         if (saved == null || saved.Tabs.Count == 0) return;
         _restoredFrom = saved.SavedAt;
@@ -2704,8 +2766,12 @@ internal sealed class MainForm : Form
         TabPage selectPage = null;
         int reconnects = ReconnectAtStart;
 
+        _toOpen.AddRange(saved.Tabs);
         foreach (var tab in saved.Tabs)
         {
+            if (_closing) break;   // the rest stay in _toOpen, so they're saved for next time
+            _toOpen.Remove(tab);
+            _opening1 = tab;
             try
             {
                 TabPage page;
@@ -2717,11 +2783,13 @@ internal sealed class MainForm : Form
                     else page = AddPlaceholder(tab);
                 }
                 else page = await RestoreLocalAsync(tab);
-                if (tab.PoppedOut) { PopOutRestored(page, tab); continue; }
+                if (tab.PoppedOut && page != null && !_placeholders.ContainsKey(page)) { PopOutRestored(page, tab); continue; }
                 if (tab == selected && page != null) selectPage = page;
             }
             catch (Exception ex) { Log.Write($"Couldn't reopen {tab.Name}: {ex.Message}"); }
+            finally { _opening1 = null; }
         }
+        if (_closing) return;
         if (_placeholders.Count > 0)
         {
             ApplyTheme();   // the placeholders' buttons
@@ -2735,23 +2803,30 @@ internal sealed class MainForm : Form
     /// <summary>AWS tabs that waited for sign-in: the server list has loaded now.</summary>
     private async Task RestorePendingAsync()
     {
+        if (_closing) return;
         var waiting = _pendingRestore.ToList();
         _pendingRestore.Clear();
+        _toOpen.AddRange(waiting);
         int reconnects = ReconnectAtStart;
         foreach (var tab in waiting)
         {
+            if (_closing) break;
+            _toOpen.Remove(tab);
+            _opening1 = tab;
             try
             {
                 if (reconnects > 0 || tab.PoppedOut)
                 {
                     reconnects--;
                     var page = await RestoreRemoteAsync(tab);
-                    if (tab.PoppedOut) PopOutRestored(page, tab);
+                    if (tab.PoppedOut && page != null && !_placeholders.ContainsKey(page)) PopOutRestored(page, tab);
                 }
                 else AddPlaceholder(tab);
             }
             catch (Exception ex) { Log.Write($"Couldn't reopen {tab.Name}: {ex.Message}"); }
+            finally { _opening1 = null; }
         }
+        if (_closing) return;
         if (_placeholders.Count > 0)
         {
             ApplyTheme();
@@ -2778,9 +2853,10 @@ internal sealed class MainForm : Form
     private async Task ReconnectPlaceholdersLoopAsync()
     {
         var tried = new HashSet<TabPage>();
-        while (!IsDisposed && _placeholders.Count > 0)
+        while (!IsDisposed && !_closing && _placeholders.Count > 0)
         {
             await Task.Delay(ReconnectBatchPause);
+            if (IsDisposed || _closing) break;
             // ready to connect now; AWS tabs whose server isn't in the list yet (not signed in, say) wait their turn and
             // are picked up as soon as it is (after signing in), checked each pass
             var waiting = _tabs.TabPages.Cast<TabPage>().Where(p => _placeholders.ContainsKey(p) && !tried.Contains(p)).ToList();
@@ -2789,9 +2865,14 @@ internal sealed class MainForm : Form
             if (batch.Count == 0)
             {
                 foreach (var p in waiting)   // say why on each one still waiting
+                {
                     if (p.Controls.Find(PlaceholderTextName, true).FirstOrDefault() is Label text)
                         text.Text = _aws.Count == 0 ? $"Sign in to AWS to reconnect {_placeholders[p].Name}: it reconnects by itself once you do."
                                                     : $"{_placeholders[p].Name} isn't in the server list any more.";
+                    // signed in and still not listed: it's gone, not waiting; stop checking it (it used to wake this
+                    // loop every few seconds for as long as Switchboard ran). A new restore pass starts after a sign-in.
+                    if (_aws.Count > 0) tried.Add(p);
+                }
                 continue;
             }
             Log.Write($"Restore: reconnecting {batch.Count} more tab(s); {_placeholders.Count - batch.Count} waiting after these");
@@ -2841,6 +2922,15 @@ internal sealed class MainForm : Form
         {
             Log.Write($"Restore: {tab.Name} wasn't reopened (the server or connection no longer exists)");
             return null;
+        }
+        if (into == null && !inst.Online && !inst.IsSaved)
+        {
+            // restoring asks nothing (it used to ask "Start it?" or say "Can't connect" for each one, and No lost the
+            // tab): it waits as a placeholder saying why, and Reconnect there connects (or offers to start it) as usual
+            var slot = into ?? AddPlaceholder(tab);
+            if (slot.Controls.Find(PlaceholderTextName, true).FirstOrDefault() is Label why)
+                why.Text = $"{tab.Name.Trim()} isn't online ({OfflineReason(inst)}). Reconnect when it's running.";
+            return slot;
         }
         var protocol = tab.Kind == "ssh" ? Protocol.Ssh : tab.Kind == "vnc" ? Protocol.Vnc : Protocol.Rdp;
         await ConnectAsync(inst, protocol, tab.AsUser, "", tab.Kind == "ssh" ? SessionRestore.ReadScrollback(tab) : null, into, quietly);
@@ -2920,6 +3010,12 @@ internal sealed class MainForm : Form
     /// </summary>
     /// <param name="slot">The placeholder to take over, or null for a new tab.</param>
     /// <param name="quietly">In the background: leave the selected tab as it is.</param>
+    /// <summary>
+    /// A restore or reconnect that should stop now it's past its slow part (tunnel, sign-in): Switchboard is closing, or
+    /// the placeholder it was going to replace has been closed (otherwise it came back as a new tab, selected).
+    /// </summary>
+    private bool Abandoned(TabPage into) => _closing || (into != null && !_placeholders.ContainsKey(into));
+
     private TabPage ShowSessionTab(TabPage page, TabPage slot, bool quietly)
     {
         if (slot == null || !_tabs.TabPages.Contains(slot) || !_placeholders.ContainsKey(slot))
@@ -2987,7 +3083,14 @@ internal sealed class MainForm : Form
             if (!background) SetStatus(why);
             return;
         }
-        if (!_activating.Add(page)) return;   // already on its way (a click while the background pass reaches it)
+        if (background && FindTarget(tab) is { Online: false, IsSaved: false } offline)
+        {
+            // a background pass asks nothing about a server that's off: the placeholder says so; Reconnect asks
+            if (page.Controls.Find(PlaceholderTextName, true).FirstOrDefault() is Label off)
+                off.Text = $"{tab.Name.Trim()} isn't online ({OfflineReason(offline)}). Reconnect when it's running.";
+            return;
+        }
+        if (_closing || !_activating.Add(page)) return;   // already on its way (a click while the background pass reaches it)
         try
         {
             // the new tab goes in the placeholder's place (ShowSessionTab), then the placeholder goes: nothing moves
@@ -3379,6 +3482,7 @@ internal sealed class MainForm : Form
             SetStatus($"Not connected to {inst.Name}: you're not signed in to AWS");
             return;
         }
+        if (Abandoned(into)) return;
 
         var page = new TabPage(Badged(inst, Protocol.Ssh, inst.Name + ProtocolSuffix(inst, Protocol.Ssh) + (asUser == null ? "" : $" ({asUser})")))
             { BackColor = Theme.Current.Back, Tag = ThemedTabControl.BadgeTag(BadgeFor(inst, Protocol.Ssh)) };
