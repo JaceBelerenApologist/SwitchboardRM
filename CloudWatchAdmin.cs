@@ -273,7 +273,8 @@ internal static class CloudWatchAdmin
         return all;
     }
 
-    /// <summary>Average CPU over the last hour, 5-minute points (what every server has, detailed monitoring or not).</summary>
+    /// <summary>Average CPU over the last hour in 1-minute periods: 60 points with detailed monitoring; without it CloudWatch
+    /// only has a point every 5 minutes, and those are what come back.</summary>
     public static async Task<List<(DateTime Time, double Value)>> CpuLastHourAsync(string profile, string region, string instanceId, CancellationToken ct)
     {
         using var cw = Client(profile, region);
@@ -283,7 +284,7 @@ internal static class CloudWatchAdmin
             Dimensions = new List<Dimension> { new() { Name = "InstanceId", Value = instanceId } },
         };
         var end = DateTime.UtcNow;
-        var data = await GetDataAsync(cw, new List<Query> { q }, end.AddHours(-1), end, 300, ct);
+        var data = await GetDataAsync(cw, new List<Query> { q }, end.AddHours(-1), end, 60, ct);
         return data["cpu"];
     }
 

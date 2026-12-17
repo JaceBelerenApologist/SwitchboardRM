@@ -3,6 +3,14 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.36.0 (2026-12-17)
+
+- The CPU graph in the details panel now refreshes every minute instead of every 5 minutes, and shows 1-minute points
+  for servers with detailed monitoring (60 an hour instead of 12). Servers without it still have a point every 5 minutes
+  (that's all CloudWatch records for them), but a new one now appears within about a minute of reaching CloudWatch.
+  It's one small CloudWatch request a minute, for the selected server only, and only while the panel is open; alarms
+  are still read every 5 minutes.
+
 ## 3.35.0 (2026-12-17)
 
 - **SSH keys** (new Tools menu): every key in your `.ssh` folder with its type, fingerprint, whether it has a

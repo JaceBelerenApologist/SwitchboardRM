@@ -13,7 +13,11 @@ namespace SwitchboardRM;
 /// </summary>
 internal sealed class ServerPanel : Control
 {
-    private static readonly TimeSpan ShotAge = TimeSpan.FromSeconds(60), InfoAge = TimeSpan.FromMinutes(5);
+    // CPU every minute: CloudWatch's finest data is 1-minute (detailed monitoring) and arrives a minute or two late, so
+    // asking more often shows nothing new. One GetMetricData call a minute for the selected server only costs next to
+    // nothing. Alarms are read for the whole region at once and shared, so they keep a 5-minute cache.
+    private static readonly TimeSpan ShotAge = TimeSpan.FromSeconds(60), InfoAge = TimeSpan.FromMinutes(1),
+        AlarmAge = TimeSpan.FromMinutes(5);
 
     private sealed class Cache
     {
@@ -193,7 +197,7 @@ internal sealed class ServerPanel : Control
         try
         {
             var cpu = CloudWatchAdmin.CpuLastHourAsync(profile, inst.Region, inst.Id, ct);
-            var alarms = CloudWatchAdmin.AlarmsAsync(profile, inst.Region, inst.Id, ct, InfoAge);
+            var alarms = CloudWatchAdmin.AlarmsAsync(profile, inst.Region, inst.Id, ct, AlarmAge);
             try { c.Cpu = await cpu; c.CpuNote = null; }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) { c.Cpu = null; c.CpuNote = Aws.Friendly(ex); }
