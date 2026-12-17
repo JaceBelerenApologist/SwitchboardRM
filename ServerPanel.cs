@@ -52,7 +52,7 @@ internal sealed class ServerPanel : Control
     private (Hit Hit, ServerPage Page) _hover;
     private string _tipText = "";
     private Font _bold, _small, _link;
-    private Form _viewer;
+    private ShotViewer _viewer;
 
     /// <summary>The selected server's card (MainForm.TipFor), so the panel and the tooltip always agree.</summary>
     public Func<Instance, TipContent> Content;
@@ -158,6 +158,7 @@ internal sealed class ServerPanel : Control
     {
         c.ShotLoading = true;
         Invalidate();
+        if (_viewer?.Shows(c) == true) _viewer.ShowShot();
         try
         {
             var bytes = await ServerAdmin.ScreenshotAsync(profile, inst.Region, inst.Id, ct);
@@ -182,6 +183,7 @@ internal sealed class ServerPanel : Control
             c.ShotState = inst.State;
             c.ShotAt = DateTime.UtcNow;
             if (!IsDisposed) Invalidate();
+            if (_viewer?.Shows(c) == true) _viewer.ShowShot();   // the enlarged view follows every new screenshot
         }
     }
 
@@ -703,28 +705,128 @@ internal sealed class ServerPanel : Control
         }
     }
 
-    /// <summary>The screenshot full size (up to most of the screen), in a window of its own; Esc closes it.</summary>
+    /// <summary>
+    /// The screenshot full size (up to most of the screen), in a window of its own, for the server it was opened for
+    /// (selecting another server doesn't change it). Refresh / F5 takes a new one; it can also keep taking them.
+    /// </summary>
     private void Enlarge()
     {
-        if (_inst == null || Get(_inst).Shot is not { } shot) return;
+        if (_inst == null || Get(_inst) is not { Shot: not null } c) return;
         _viewer?.Close();
-        var copy = new Bitmap(shot);   // the cache may replace its picture while this is open
-        var box = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, Image = copy, BackColor = Color.Black };
-        var work = Screen.FromControl(this).WorkingArea;
-        var size = new Size(Math.Min(copy.Width, work.Width * 85 / 100), Math.Min(copy.Height, work.Height * 85 / 100));
-        var f = new Form
-        {
-            Text = $"Screen: {_inst.Name} ({Ago(Get(_inst).ShotAt)})",
-            ClientSize = size, StartPosition = FormStartPosition.CenterScreen, KeyPreview = true,
-            ShowInTaskbar = false, MinimizeBox = false, Icon = AppIcon.Icon,
-        };
-        f.Controls.Add(box);
-        f.KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) f.Close(); };
-        f.HandleCreated += (_, _) => Theme.ApplyTitleBar(f);
-        f.FormClosed += (_, _) => { if (_viewer == f) _viewer = null; box.Image = null; copy.Dispose(); };
-        Theme.Apply(f, Theme.Current.IsDark);
+        var inst = _inst;
+        string profile = _profile;
+        var f = new ShotViewer(inst.Name, c, ct => LoadShotAsync(inst, profile, c, ct), Screen.FromControl(this).WorkingArea);
+        f.FormClosed += (_, _) => { if (_viewer == f) _viewer = null; };
         _viewer = f;
         f.Show(FindForm());
+    }
+
+    private sealed class ShotViewer : Form
+    {
+        private const int AutoSeconds = 10;
+        private readonly Cache _c;
+        private readonly Func<CancellationToken, Task> _take;
+        private readonly string _name;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly PictureBox _box = new() { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Black };
+        private readonly Label _status = new() { AutoSize = true, Anchor = AnchorStyles.Left, UseMnemonic = false };
+        private readonly ThemedCheckBox _auto = new() { Text = $"Update every {AutoSeconds} seconds", AutoSize = true, Anchor = AnchorStyles.Left };
+        private readonly Button _refresh = new() { Text = "Refresh (F5)", AutoSize = true, Anchor = AnchorStyles.Right, Tag = "primary" };
+        private readonly System.Windows.Forms.Timer _tick = new() { Interval = 1000 };
+        private Image _shown, _copy;
+
+        public ShotViewer(string name, Cache c, Func<CancellationToken, Task> take, Rectangle work)
+        {
+            _name = name; _c = c; _take = take;
+            Icon = AppIcon.Icon;
+            ShowInTaskbar = false;
+            MinimizeBox = false;
+            KeyPreview = true;
+            StartPosition = FormStartPosition.CenterScreen;
+
+            var bar = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 3, RowCount = 1, Padding = new Padding(8, 6, 8, 6) };
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            bar.Controls.Add(_status, 0, 0);
+            bar.Controls.Add(_auto, 1, 0);
+            bar.Controls.Add(_refresh, 2, 0);
+            _auto.Margin = new Padding(12, 3, 12, 3);
+            Controls.Add(_box);
+            Controls.Add(bar);
+
+            var size = c.Shot?.Size ?? new Size(1024, 768);
+            ClientSize = new Size(Math.Min(size.Width, work.Width * 85 / 100), Math.Min(size.Height, work.Height * 85 / 100) + bar.PreferredSize.Height);
+
+            _refresh.Click += async (_, _) => await TakeAsync();
+            KeyDown += async (_, e) =>
+            {
+                if (e.KeyCode == Keys.Escape) Close();
+                else if (e.KeyCode == Keys.F5) { e.Handled = true; await TakeAsync(); }
+            };
+            _tick.Tick += async (_, _) =>
+            {
+                ShowStatus();   // keeps "taken 20 s ago" current
+                if (_auto.Checked && !_c.ShotLoading && DateTime.UtcNow - _c.ShotAt >= TimeSpan.FromSeconds(AutoSeconds)) await TakeAsync();
+            };
+            _tick.Start();
+            Theme.Apply(this, Theme.Current.IsDark);
+            ShowShot();
+        }
+
+        public bool Shows(Cache c) => ReferenceEquals(c, _c) && !IsDisposed;
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Theme.ApplyTitleBar(this);
+        }
+
+        private async Task TakeAsync()
+        {
+            if (_c.ShotLoading || _cts.IsCancellationRequested) return;
+            try { await _take(_cts.Token); }
+            catch (Exception ex) { Log.Write("Screen viewer: " + ex.Message); }
+        }
+
+        /// <summary>The cache's current picture and state (a new picture replaces the shown copy).</summary>
+        public void ShowShot()
+        {
+            if (IsDisposed) return;
+            if (_c.Shot != null && !ReferenceEquals(_c.Shot, _shown))
+            {
+                // a copy: the cache disposes its picture when it gets a newer one
+                var old = _copy;
+                _shown = _c.Shot;
+                _copy = new Bitmap(_c.Shot);
+                _box.Image = _copy;
+                old?.Dispose();
+            }
+            ShowStatus();
+        }
+
+        private void ShowStatus()
+        {
+            if (IsDisposed) return;
+            Text = $"Screen: {_name}";
+            _status.Text = _c.ShotLoading ? "Taking a new screenshot ..."
+                         : _c.ShotNote is { Length: > 0 } note ? $"Couldn't take a new screenshot: {note}"
+                         : $"Taken {Ago(_c.ShotAt)}";
+            _refresh.Enabled = !_c.ShotLoading;
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            _tick.Stop();
+            _cts.Cancel();
+            base.OnFormClosed(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { _tick.Dispose(); _cts.Dispose(); _box.Image = null; _copy?.Dispose(); }
+            base.Dispose(disposing);
+        }
     }
 
     protected override void Dispose(bool disposing)

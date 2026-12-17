@@ -3,6 +3,13 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.33.0 (2026-12-17)
+
+- The enlarged screenshot (click the picture in the details panel) can now be updated: it has a Refresh button (or
+  press F5) and an "Update every 10 seconds" option, handy for watching a server start up or shut down. It shows when
+  the picture was taken, says when a new one is being taken or couldn't be, and also follows a refresh made from the
+  details panel. It stays on the server it was opened for, even if you select another one in the list.
+
 ## 3.32.3 (2026-12-17)
 
 - Updated the WebView2 component (the part Switchboard uses to host terminals, VNC, sign-in and claude.ai) to
