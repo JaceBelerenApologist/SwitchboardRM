@@ -429,6 +429,11 @@ internal static class Theme
                 side.BackColor = p.Raised;
                 foreach (Control child in side.Controls) { child.BackColor = p.Raised; child.ForeColor = p.Text; child.Invalidate(); }
                 return;
+            case ChipToggle chip:
+                chip.BackColor = p.Back;
+                chip.ForeColor = p.Text;
+                chip.Invalidate();
+                return;
             case ThemedCheckBox tcb:
                 tcb.BackColor = p.Back;
                 tcb.ForeColor = p.Text;
@@ -807,10 +812,21 @@ internal sealed class ThemedRenderer : ToolStripProfessionalRenderer
 /// <summary>Server list that draws its own rows and headers so it can follow the theme.</summary>
 internal sealed class ThemedListView : ListView
 {
-    public int SortColumn = -1;
-    public bool SortDescending;
+    private int _sortColumn = -1;
+    private bool _sortDescending;
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public int SortColumn { get => _sortColumn; set { if (_sortColumn != value) { _sortColumn = value; _header?.Repaint(); } } }
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public bool SortDescending { get => _sortDescending; set { if (_sortDescending != value) { _sortDescending = value; _header?.Repaint(); } } }
+    private HeaderPainter _header;
     /// <summary>Optional text colour for a cell (e.g. the Status column); null keeps the normal colour.</summary>
     public Func<ListViewItem, int, Color?> CellColor;
+    /// <summary>Optional status dot before the first column's text (null = no dot for that item).</summary>
+    public Func<ListViewItem, Color?> DotColor;
+    /// <summary>The scroll position or the vertical bar's presence may have changed (for ListScrollHost).</summary>
+    public event Action ScrollChanged;
+    private ImageList _rowHeight;   // an empty image list only sets the row height (ListView has no other way)
+    private bool _scrollPosted, _notifying;
 
     private const TextFormatFlags Flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
         TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
@@ -831,6 +847,17 @@ internal sealed class ThemedListView : ListView
     {
         base.OnHandleCreated(e);
         Theme.StyleScrollbars(this);
+        UpdateRowHeight();
+        _header?.ReleaseHandle();
+        var header = ListNative.SendMessage(Handle, ListNative.LVM_GETHEADER, IntPtr.Zero, IntPtr.Zero);
+        _header = header == IntPtr.Zero ? null : new HeaderPainter(this, header);
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        _header?.ReleaseHandle();
+        _header = null;
+        base.OnHandleDestroyed(e);
     }
 
     protected override void OnResize(EventArgs e)
@@ -839,19 +866,165 @@ internal sealed class ThemedListView : ListView
         FillLastColumn();
     }
 
-    protected override void OnDrawColumnHeader(DrawListViewColumnHeaderEventArgs e)
+    protected override void OnFontChanged(EventArgs e)
     {
-        var p = Theme.Current;
-        using (var b = new SolidBrush(p.Raised)) e.Graphics.FillRectangle(b, e.Bounds);
+        base.OnFontChanged(e);
+        UpdateRowHeight();
+    }
 
-        bool sorted = e.ColumnIndex == SortColumn;
-        string text = e.Header.Text + (sorted ? (SortDescending ? "  ▼" : "  ▲") : "");
-        TextRenderer.DrawText(e.Graphics, text, Font, Rectangle.Inflate(e.Bounds, -6, 0),
-            sorted ? p.AccentFore : p.Text, Flags);
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        UpdateRowHeight();
+    }
 
-        using var pen = new Pen(p.Border);
-        e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
-        e.Graphics.DrawLine(pen, e.Bounds.Right - 1, e.Bounds.Top + 4, e.Bounds.Right - 1, e.Bounds.Bottom - 5);
+    /// <summary>Rows a little taller than the text (about 25 px at 100% with the default font), for breathing room.</summary>
+    private void UpdateRowHeight()
+    {
+        if (View != View.Details) return;
+        int h = Math.Min(255, Font.Height + LogicalToDeviceUnits(9));
+        if (_rowHeight?.ImageSize.Height == h) return;
+        var old = _rowHeight;
+        _rowHeight = new ImageList { ImageSize = new Size(1, h) };
+        SmallImageList = _rowHeight;
+        old?.Dispose();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _rowHeight?.Dispose();
+        base.Dispose(disposing);
+    }
+
+    // ---------------------------------------------------------------- scrolling (for ListScrollHost's thin bar)
+
+    public bool HasVerticalBar => IsHandleCreated &&
+        ((long)ListNative.GetWindowLongPtr(Handle, ListNative.GWL_STYLE) & ListNative.WS_VSCROLL) != 0;
+
+    public bool GetVerticalScroll(out int min, out int max, out int page, out int pos)
+    {
+        var si = new ListNative.SCROLLINFO { cbSize = Marshal.SizeOf<ListNative.SCROLLINFO>(), fMask = ListNative.SIF_ALL };
+        bool ok = IsHandleCreated && ListNative.GetScrollInfo(Handle, ListNative.SB_VERT, ref si);
+        (min, max, page, pos) = (si.nMin, si.nMax, si.nPage, si.nPos);
+        return ok;
+    }
+
+    /// <summary>Bottom of the column headers, in this control's coordinates.</summary>
+    public int HeaderBottom
+    {
+        get
+        {
+            if (!IsHandleCreated) return 0;
+            var header = ListNative.SendMessage(Handle, ListNative.LVM_GETHEADER, IntPtr.Zero, IntPtr.Zero);
+            if (header == IntPtr.Zero || !ListNative.GetWindowRect(header, out var r)) return 0;
+            return PointToClient(new Point(r.Left, r.Bottom)).Y;
+        }
+    }
+
+    private int RowPixels => Items.Count > 0 ? GetItemRect(0).Height : Font.Height + LogicalToDeviceUnits(9);
+
+    public void ScrollRows(int rows)
+    {
+        if (rows != 0 && IsHandleCreated) ListNative.SendMessage(Handle, ListNative.LVM_SCROLL, IntPtr.Zero, (IntPtr)(rows * RowPixels));
+    }
+
+    public void ScrollPage(int direction)
+    {
+        if (GetVerticalScroll(out _, out _, out int page, out _)) ScrollRows(direction * Math.Max(1, page - 1));
+    }
+
+    public void ForwardWheel(int delta)
+    {
+        int lines = SystemInformation.MouseWheelScrollLines;
+        int rows = lines < 0 && GetVerticalScroll(out _, out _, out int page, out _) ? page : Math.Max(1, lines);
+        ScrollRows(-delta * rows / 120);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        // Only what can move the view or add / remove the native bar: WM_SIZE, WM_NCCALCSIZE, WM_KEYDOWN, WM_VSCROLL,
+        // WM_MOUSEWHEEL, and the list's item / scroll messages (insert, delete, delete all, ensure visible, scroll,
+        // set item count). Not every LVM_* message: the host's own queries (LVM_GETHEADER, item bounds) would announce
+        // a change, the host would query again, and so on for ever, starving painting. Once per burst, and nothing
+        // raised while the host is handling it counts.
+        if (_notifying) return;
+        if (m.Msg is 0x0005 or 0x0083 or 0x0100 or 0x0115 or 0x020A
+                  or 0x1007 or 0x104D or 0x1008 or 0x1009 or 0x1013 or 0x1014 or 0x102F)
+        {
+            if (_scrollPosted || ScrollChanged == null || !IsHandleCreated) return;
+            _scrollPosted = true;
+            BeginInvoke(() =>
+            {
+                _scrollPosted = false;
+                _notifying = true;
+                try { ScrollChanged?.Invoke(); }
+                finally { _notifying = false; }
+            });
+        }
+    }
+
+    /// <summary>
+    /// Paints the column header itself (its WM_PAINT), rather than through the list's owner-draw event: before raising
+    /// that event WinForms turns the header's font handle back into a .NET Font, which fails for fonts loaded from the
+    /// fonts folder ("Only TrueType fonts are supported"); the error is swallowed and Windows draws a plain white header.
+    /// Flat: the list's own background, muted names, the sort arrow, one line under the whole header, no dividers.
+    /// </summary>
+    private sealed class HeaderPainter : NativeWindow
+    {
+        private const int WM_PAINT = 0x000F, WM_ERASEBKGND = 0x0014, HDM_GETITEMCOUNT = 0x1200, HDM_GETITEMRECT = 0x1207;
+        private readonly ThemedListView _list;
+
+        public HeaderPainter(ThemedListView list, IntPtr header)
+        {
+            _list = list;
+            AssignHandle(header);
+        }
+
+        public void Repaint()
+        {
+            if (Handle != IntPtr.Zero) ListNative.InvalidateRect(Handle, IntPtr.Zero, false);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_ERASEBKGND) { m.Result = (IntPtr)1; return; }
+            if (m.Msg != WM_PAINT) { base.WndProc(ref m); return; }
+            var ps = new ListNative.PAINTSTRUCT();
+            IntPtr hdc = ListNative.BeginPaint(Handle, ref ps);
+            try
+            {
+                ListNative.GetClientRect(Handle, out var rc);
+                var client = Rectangle.FromLTRB(rc.Left, rc.Top, rc.Right, rc.Bottom);
+                if (client.Width > 0 && client.Height > 0)
+                {
+                    using var target = Graphics.FromHdc(hdc);
+                    using var buffer = BufferedGraphicsManager.Current.Allocate(target, client);
+                    Draw(buffer.Graphics, client);
+                    buffer.Render(target);
+                }
+            }
+            catch (Exception ex) { Log.Write("List header paint: " + ex.Message); }
+            finally { ListNative.EndPaint(Handle, ref ps); }
+        }
+
+        private void Draw(Graphics g, Rectangle client)
+        {
+            var p = Theme.Current;
+            g.Clear(p.Surface);
+            int count = (int)ListNative.SendMessage(Handle, HDM_GETITEMCOUNT, IntPtr.Zero, IntPtr.Zero);
+            for (int i = 0; i < count && i < _list.Columns.Count; i++)
+            {
+                var r = new ListNative.RECT();
+                if (ListNative.SendMessage(Handle, HDM_GETITEMRECT, (IntPtr)i, ref r) == IntPtr.Zero) continue;
+                var bounds = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+                bool sorted = i == _list.SortColumn;
+                string text = _list.Columns[i].Text + (sorted ? (_list.SortDescending ? "  ▼" : "  ▲") : "");
+                TextRenderer.DrawText(g, text, _list.Font, Rectangle.Inflate(bounds, -6, 0), sorted ? p.AccentFore : p.Muted, Flags);
+            }
+            using var pen = new Pen(p.Border);
+            g.DrawLine(pen, client.Left, client.Bottom - 1, client.Right, client.Bottom - 1);
+        }
     }
 
     protected override void OnDrawItem(DrawListViewItemEventArgs e) { /* drawn per cell below */ }
@@ -867,13 +1040,21 @@ internal sealed class ThemedListView : ListView
 
         using (var b = new SolidBrush(selected ? p.Accent : p.Surface)) e.Graphics.FillRectangle(b, bounds);
         var fore = selected ? p.AccentText : CellColor?.Invoke(e.Item, e.ColumnIndex) ?? (offline ? p.Muted : p.Text);
-        TextRenderer.DrawText(e.Graphics, e.SubItem.Text, Font, Rectangle.Inflate(bounds, -6, 0), fore, Flags);
+        var textBounds = Rectangle.Inflate(bounds, -6, 0);
 
-        if (!selected)
+        // the status dot before the name: colour says the state, so the text can stay quiet (no row lines either)
+        if (e.ColumnIndex == 0 && DotColor?.Invoke(e.Item) is Color dot)
         {
-            using var pen = new Pen(p.Border);
-            e.Graphics.DrawLine(pen, bounds.Left, bounds.Bottom - 1, bounds.Right, bounds.Bottom - 1);
+            int d = LogicalToDeviceUnits(7);
+            var old = e.Graphics.SmoothingMode;
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var b = new SolidBrush(selected ? fore : dot))   // on the selected row: the same colour as its text
+                e.Graphics.FillEllipse(b, textBounds.Left + 1, bounds.Top + (bounds.Height - d) / 2, d, d);
+            e.Graphics.SmoothingMode = old;
+            int shift = d + LogicalToDeviceUnits(8);
+            textBounds = new Rectangle(textBounds.Left + shift, textBounds.Top, Math.Max(0, textBounds.Width - shift), textBounds.Height);
         }
+        TextRenderer.DrawText(e.Graphics, e.SubItem.Text, Font, textBounds, fore, Flags);
     }
 }
 

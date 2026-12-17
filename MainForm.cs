@@ -106,8 +106,9 @@ internal sealed class MainForm : Form
 
     // left side
     private readonly TextBox _txtSearch = new();
-    private readonly ThemedCheckBox _chkWin = new() { Text = "Windows only", AutoSize = true };
-    private readonly ThemedCheckBox _chkOffline = new() { Text = "Hide offline", AutoSize = true };
+    private readonly ChipToggle _chkWin = new() { Text = "Windows only" };
+    private readonly ChipToggle _chkOffline = new() { Text = "Hide offline" };
+    private readonly Label _shownCount = new() { AutoSize = true, UseMnemonic = false, Tag = "muted" };
 
     // start / stop / reboot in progress: instance ID -> what the Status column shows meanwhile
     private readonly Dictionary<string, string> _actions = new();
@@ -517,20 +518,27 @@ internal sealed class MainForm : Form
         _statusStrip.Items.Add(_progress);
         _statusStrip.Items.Add(_status);
 
-        // left: search + list
-        var searchPanel = new Panel { Dock = DockStyle.Top, Height = 34 };
+        // left: search (a row of its own, full width), then the filters as small toggles with a count of what's shown
+        var searchPanel = new Panel { Dock = DockStyle.Top, Height = LogicalToDeviceUnits(30), Padding = new Padding(6, 6, 6, 0) };
         _txtSearch.PlaceholderText = "Search name, IP, instance ID, tag ...";
-        searchPanel.Padding = new Padding(6, 6, 6, 0);
         _txtSearch.Dock = DockStyle.Fill;
-        foreach (var c in new[] { _chkWin, _chkOffline })
-        {
-            c.Dock = DockStyle.Right;
-            c.Padding = new Padding(10, 0, 0, 0);
-        }
-        searchPanel.Controls.Add(_chkOffline); // docked first, so it sits furthest right
-        searchPanel.Controls.Add(_chkWin);
         searchPanel.Controls.Add(_txtSearch);
-        _txtSearch.BringToFront(); // docked last, so it takes whatever width the checkbox leaves
+        var filterRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top, AutoSize = true, WrapContents = false, Padding = new Padding(6, 5, 6, 4),
+        };
+        _chkOffline.Margin = new Padding(0, 0, 6, 0);
+        _chkWin.Margin = new Padding(0, 0, 6, 0);
+        filterRow.Controls.Add(_chkOffline);
+        filterRow.Controls.Add(_chkWin);
+        filterRow.Controls.Add(_shownCount);
+        // the count sits at the right edge of the row
+        filterRow.Layout += (_, _) =>
+        {
+            int used = _chkOffline.Width + _chkOffline.Margin.Horizontal + (_chkWin.Visible ? _chkWin.Width + _chkWin.Margin.Horizontal : 0);
+            int left = Math.Max(0, filterRow.ClientSize.Width - filterRow.Padding.Horizontal - used - _shownCount.Width - 2);
+            _shownCount.Margin = new Padding(left, (_chkOffline.Height - _shownCount.Height) / 2, 0, 0);
+        };
         _chkWin.Visible = !_settings.SavedView;
         if (_settings.SavedView) _txtSearch.PlaceholderText = "Search name, address, user ...";
 
@@ -645,12 +653,17 @@ internal sealed class MainForm : Form
             _miWinPassword.Visible = Selected() is { IsEc2: true, IsSaved: false } w && IsWindows(w);   // key pair passwords: Windows only
         };
         _list.ContextMenuStrip = _listMenu;
+        // the dot before the name carries the state's colour, so the Status text stays quiet unless something needs
+        // attention (starting, stopping, not answering)
+        _list.DotColor = item => item.Tag is Instance dotInst ? DotColorFor(dotInst) : null;
         _list.CellColor = (item, column) =>
-            ColumnKey(column) == "Status" && item.Tag is Instance inst ? StatusColor(inst) : null;
+            ColumnKey(column) != "Status" || item.Tag is not Instance inst ? null
+            : StatusColor(inst) is Color c && c != Theme.Current.Good ? c : Theme.Current.Muted;
 
-        _split.Panel1.Controls.Add(searchPanel);
-        _split.Panel1.Controls.Add(_viewBar);   // added after the search row, so it docks above it
-        _split.Panel1.Controls.Add(_list);
+        _split.Panel1.Controls.Add(new ListScrollHost(_list) { Dock = DockStyle.Fill });
+        _split.Panel1.Controls.Add(filterRow);
+        _split.Panel1.Controls.Add(searchPanel);   // docked after the filters, so it sits above them
+        _split.Panel1.Controls.Add(_viewBar);      // added after the search row, so it docks above it
         // the details panel docks first (at the bottom), its splitter just above it, the list fills the rest
         _split.Panel1.Controls.Add(_detailsSplitter);
         _split.Panel1.Controls.Add(_details);
@@ -1263,6 +1276,8 @@ internal sealed class MainForm : Form
         _tabAws.Text = $"AWS servers ({awsCount})";
         _tabSaved.Text = $"Saved RDP ({savedCount})";
         var inView = _all.Where(i => i.IsSaved == _savedView).ToList();
+        _shownCount.Text = ordered.Count == inView.Count ? $"{ordered.Count} shown" : $"{ordered.Count} of {inView.Count} shown";
+        _shownCount.Parent?.PerformLayout();
         SetStatus(_savedView && savedCount == 0
             ? "No saved connections yet. Click + to add one."
             : $"{ordered.Count} shown of {inView.Count} {(_savedView ? "saved connection(s)" : "instance(s)")}, " +
@@ -5236,6 +5251,13 @@ internal sealed class MainForm : Form
     }
 
     private string StatusOf(Instance i) => _actions.TryGetValue(i.Id, out var a) ? a : i.StatusText;
+
+    /// <summary>The list's status dot: green up, amber changing, red not answering, grey off / unknown.</summary>
+    private Color DotColorFor(Instance i)
+    {
+        var c = i.IsSaved ? StatusColor(StatusOf(i)) : StatusColor(i);
+        return c ?? Color.FromArgb(Theme.Current.IsDark ? 110 : 150, Theme.Current.Muted);
+    }
 
     private Color? StatusColor(Instance i)
     {

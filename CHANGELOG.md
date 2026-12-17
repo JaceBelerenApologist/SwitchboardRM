@@ -3,6 +3,23 @@
 All notable changes to Switchboard Remote Manager (called AWS RDP Launcher before 2.0). Versions follow MAJOR.MINOR.PATCH:
 PATCH for fixes, MINOR for new features, MAJOR for changes that break existing setups.
 
+## 3.34.0 (2026-12-17)
+
+- A new app icon: two offset chevrons, purple and lavender, on a dark rounded tile. It replaces the old icon, whose
+  details turned into a blur at the small sizes Windows uses in title bars, the taskbar and the tray. Drawn for
+  Switchboard (the source drawings are in Assets\icon-source), with heavier strokes at the smallest sizes.
+- A cleaner server list:
+  - No lines between rows, and slightly taller rows.
+  - A small status dot before each name (green online, amber changing, red not answering, grey off), so the Status
+    column no longer turns into a wall of green; its text is coloured only when something needs attention.
+  - A flat column header, without dividers.
+  - A thin scroll bar in place of Windows' wide one, and no light 3D frame around the list.
+- Search has a row of its own, so its hint is no longer cut short. "Hide offline" and "Windows only" are small
+  toggles on the row below, next to a count of what's shown ("70 of 72 shown").
+- Fixed: the server list's column header was white (Windows' own) when the list used a font from the fonts folder.
+  Before drawing a header, Windows Forms turns its font back into a .NET font, which fails for privately loaded fonts;
+  the error was swallowed and Windows drew the header instead. The list now paints its header itself.
+
 ## 3.33.0 (2026-12-17)
 
 - The enlarged screenshot (click the picture in the details panel) can now be updated: it has a Refresh button (or
